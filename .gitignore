@@ -1,0 +1,56 @@
+# Environment and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Node and frontend builds
+node_modules/
+dist/
+coverage/
+.vite/
+npm-debug.log*
+
+# Editor and operating-system files
+.vscode/*
+!.vscode/extensions.json
+.idea/
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+
+# Temporary files and logs
+*.tmp
+*.temp
+*.log
+logs/
+
+# Local data, databases, models, and generated artifacts
+data/
+uploads/
+original_uploads/
+processed_artifacts/
+generated/
+*.db
+*.sqlite
+*.sqlite3
+*.gguf
+*.safetensors
+*.onnx
+*.pt
+*.pth
+
