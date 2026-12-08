@@ -1347,7 +1347,7 @@ def test_general_task_is_classified_planned_executed_and_owner_scoped(
     other_token, _ = register_user(client, "GeneralTaskOther")
 
     from app.api.v1.routes.intelligence import get_inference_service
-    from app.schemas.tasks import GeneralTaskAnswer, TaskIntent
+    from app.schemas.tasks import CriticReview, GeneralTaskAnswer, TaskIntent
     from app.services.meta_agent import MetaAgentPlan, PlannedAgent
 
     class PlannedInference:
@@ -1408,6 +1408,10 @@ def test_general_task_is_classified_planned_executed_and_owner_scoped(
         assert any(
             "verification" in dependency["output"] for dependency in dependency_results
         )
+        assert any(
+            "critic_review" in dependency["output"]
+            for dependency in dependency_results
+        )
         return CapabilityHandlerResult(
             {
                 "reasoning": GeneralTaskAnswer(
@@ -1445,8 +1449,23 @@ def test_general_task_is_classified_planned_executed_and_owner_scoped(
             }
         )
 
+    async def critic_handler(payload, context):
+        dependency_results = json.loads(payload["dependency_results"])
+        assert any(
+            "verification" in dependency["output"] for dependency in dependency_results
+        )
+        return CapabilityHandlerResult(
+            {
+                "critic_review": CriticReview(
+                    quality_status="ACCEPTED",
+                    summary="The supplied findings address the task within their limits.",
+                ).model_dump_json()
+            }
+        )
+
     handlers.register("bounded_analysis", bounded_handler)
     handlers.register("verification", verification_handler)
+    handlers.register("critic_review", critic_handler)
     handlers.register("local_llm_reasoning", result_handler)
     app.dependency_overrides[get_inference_service] = lambda: PlannedInference()
     headers = {"Authorization": f"Bearer {token}"}
@@ -1519,6 +1538,97 @@ def test_general_task_is_classified_planned_executed_and_owner_scoped(
         assert stored_run is not None
         assert stored_run.owner_id == owner_id
         assert stored_run.general_task_id == UUID(task_id)
+
+
+def test_dataset_planning_separates_analysis_from_dependent_synthesis(
+    workflow_api,
+) -> None:
+    client, factory, _, _ = workflow_api
+    token, owner_id = register_user(client, "DatasetPlan")
+
+    from app.api.v1.routes.intelligence import get_inference_service
+    from app.models.documents import KnowledgeDocument
+    from app.schemas.tasks import TaskIntent
+    from app.services.meta_agent import MetaAgentPlan, PlannedAgent
+
+    document = KnowledgeDocument(
+        owner_id=owner_id,
+        original_filename="regional-revenue.csv",
+        storage_key=f"{uuid4()}.csv",
+        file_extension=".csv",
+        mime_type="text/csv",
+        file_size_bytes=1,
+        sha256="d" * 64,
+        category="DATASET",
+        processing_status="READY",
+    )
+    with factory() as session:
+        session.add(document)
+        session.commit()
+        document_id = document.id
+
+    class PlannedInference:
+        async def generate_structured(self, prompt, response_model):
+            if response_model is TaskIntent:
+                return TaskIntent(
+                    task_type="DATA_ANALYSIS",
+                    complexity="COMPLEX",
+                    domains=["FINANCE"],
+                    title="Calculate dataset totals",
+                    goal="Calculate totals from the attached CSV.",
+                    required_capabilities=[
+                        "dataset_analysis",
+                        "local_llm_reasoning",
+                    ],
+                    attachment_need="REQUIRED",
+                    output_type="Structured analysis",
+                )
+            return MetaAgentPlan(
+                team_name="Dataset team",
+                agents=[
+                    PlannedAgent(
+                        agent_id="csv-analyst",
+                        display_name="CSV Analyst",
+                        role="Dataset Analysis Specialist",
+                        responsibility="Calculate requested dataset totals.",
+                        objective="Analyze the attached CSV.",
+                        task_scope=["Use only the attached dataset."],
+                        required_capabilities=[
+                            "dataset_analysis",
+                            "local_llm_reasoning",
+                        ],
+                    )
+                ],
+            )
+
+    app.dependency_overrides[get_inference_service] = lambda: PlannedInference()
+    headers = {"Authorization": f"Bearer {token}"}
+    created = client.post(
+        "/api/v1/intelligence/tasks",
+        headers=headers,
+        json={
+            "prompt": "Calculate the sum of Revenue by Region from the attached CSV.",
+            "document_ids": [str(document_id)],
+        },
+    )
+    assert created.status_code == 201, created.text
+
+    planned = client.post(
+        f"/api/v1/intelligence/tasks/{created.json()['id']}/plan",
+        headers=headers,
+    )
+    assert planned.status_code == 200, planned.text
+    agents = planned.json()["team"]["agents"]
+    analyst = next(agent for agent in agents if agent["agent_id"] == "csv-analyst")
+    synthesizer = next(
+        agent
+        for agent in agents
+        if agent["professional_role"] == "DecisionMind Result Analyst"
+    )
+
+    assert analyst["required_capabilities"] == ["dataset_analysis"]
+    assert "local_llm_reasoning" in synthesizer["required_capabilities"]
+    assert analyst["agent_id"] in synthesizer["dependencies"]
 
 
 def test_invalid_meta_agent_dependency_returns_planning_error(

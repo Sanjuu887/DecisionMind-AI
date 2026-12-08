@@ -63,6 +63,22 @@ export type TaskType =
   | "PLANNING"
   | "PROBLEM_SOLVING";
 
+export type TaskComplexity = "SIMPLE" | "MODERATE" | "COMPLEX";
+
+export type TaskDomain =
+  | "AGRICULTURE"
+  | "BUSINESS"
+  | "CAREER"
+  | "EDUCATION"
+  | "FINANCE"
+  | "GENERAL"
+  | "GENERAL_DECISION"
+  | "HEALTHCARE"
+  | "MARKETING"
+  | "OPERATIONS"
+  | "RESEARCH"
+  | "TECHNOLOGY";
+
 export interface TaskInformationState {
   topic: string;
   status: "UNKNOWN" | "NOT_DECIDED" | "CANNOT_PROVIDE";
@@ -72,6 +88,8 @@ export interface TaskInformationState {
 
 export interface TaskIntent {
   task_type: TaskType;
+  complexity: TaskComplexity;
+  domains: TaskDomain[];
   title: string;
   goal: string;
   entities: string[];

@@ -622,6 +622,8 @@ async def plan_general_task(
     context = {
         "task_id": str(task.id),
         "task_type": intent.get("task_type"),
+        "complexity": intent.get("complexity"),
+        "domains": intent.get("domains", []),
         "task_title": intent.get("title"),
         "problem_statement": task.prompt,
         "additional_context": task.additional_context,
@@ -653,6 +655,17 @@ async def plan_general_task(
             )
         else:
             plan = await MetaAgentPlanner(inference).plan(context, requested)
+            if intent.get("task_type") == "DATA_ANALYSIS":
+                for agent in plan.agents:
+                    if (
+                        "dataset_analysis" in agent.required_capabilities
+                        and "local_llm_reasoning" in agent.required_capabilities
+                    ):
+                        agent.required_capabilities = [
+                            capability
+                            for capability in agent.required_capabilities
+                            if capability != "local_llm_reasoning"
+                        ]
             if len(plan.agents) >= 20:
                 raise RuntimeError(
                     "The specialist plan has no room for a final result synthesizer."
@@ -1054,6 +1067,12 @@ async def plan_specialist_team(
         "assumptions": decision.assumptions,
         "known_evidence": decision.known_evidence,
         "domain_override": decision.domain_override,
+        "domains": [decision.domain_override] if decision.domain_override else [],
+        "complexity": (
+            "COMPLEX"
+            if len(decision.alternatives) > 1 or len(decision.constraints) > 2
+            else "MODERATE"
+        ),
     }
     registered = {
         capability.capability_id: capability for capability in registry.list()

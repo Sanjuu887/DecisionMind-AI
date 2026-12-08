@@ -14,6 +14,21 @@ TaskType = Literal[
     "PLANNING",
     "PROBLEM_SOLVING",
 ]
+TaskComplexity = Literal["SIMPLE", "MODERATE", "COMPLEX"]
+TaskDomain = Literal[
+    "AGRICULTURE",
+    "BUSINESS",
+    "CAREER",
+    "EDUCATION",
+    "FINANCE",
+    "GENERAL",
+    "GENERAL_DECISION",
+    "HEALTHCARE",
+    "MARKETING",
+    "OPERATIONS",
+    "RESEARCH",
+    "TECHNOLOGY",
+]
 DocumentId = Annotated[UUID, Field(strict=False)]
 
 
@@ -40,8 +55,31 @@ class TaskInformationState(StrictModel):
         return cleaned or None
 
 
+class CriticReanalysisRequest(StrictModel):
+    target_agent_id: str = Field(min_length=2, max_length=64)
+    issue: str = Field(min_length=1, max_length=1000)
+
+
+class CriticReview(StrictModel):
+    quality_status: Literal["ACCEPTED", "NEEDS_REVISION"]
+    summary: str = Field(min_length=1, max_length=1000)
+    material_issues: list[str] = Field(default_factory=list, max_length=8)
+    reanalysis_requests: list[CriticReanalysisRequest] = Field(
+        default_factory=list,
+        max_length=3,
+    )
+
+    @model_validator(mode="after")
+    def require_revision_for_reanalysis(self) -> "CriticReview":
+        if self.reanalysis_requests and self.quality_status != "NEEDS_REVISION":
+            raise ValueError("A Critic re-analysis request requires NEEDS_REVISION")
+        return self
+
+
 class TaskIntent(StrictModel):
     task_type: TaskType
+    complexity: TaskComplexity = "MODERATE"
+    domains: list[TaskDomain] = Field(default_factory=list, max_length=6)
     title: str = Field(min_length=2, max_length=200)
     goal: str = Field(min_length=1, max_length=2000)
     entities: list[str] = Field(default_factory=list, max_length=30)
@@ -83,6 +121,13 @@ class TaskIntent(StrictModel):
         if len(cleaned) != len(set(cleaned)):
             raise ValueError("Task intent list items must be unique")
         return cleaned
+
+    @field_validator("domains")
+    @classmethod
+    def require_unique_domains(cls, values: list[TaskDomain]) -> list[TaskDomain]:
+        if len(values) != len(set(values)):
+            raise ValueError("Task domains must be unique")
+        return values
 
     @field_validator("missing_information")
     @classmethod

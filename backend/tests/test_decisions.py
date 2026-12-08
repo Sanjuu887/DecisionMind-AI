@@ -296,6 +296,17 @@ def test_meta_agent_plan_is_owner_scoped_and_server_capability_bounded(
     )
     assert verifier["dependencies"] == ["context-review"]
 
+    automatic_plan = client.post(
+        f"/api/v1/intelligence/decisions/{decision_id}/plan",
+        headers=owner_headers,
+        json={},
+    )
+    assert automatic_plan.status_code == 200
+    assert any(
+        "critic_review" in agent["required_capabilities"]
+        for agent in automatic_plan.json()["agents"]
+    )
+
     forbidden_capability = client.post(
         f"/api/v1/intelligence/decisions/{decision_id}/plan",
         headers=owner_headers,

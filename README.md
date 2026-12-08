@@ -1,225 +1,539 @@
 # DecisionMind AI
-<<<<<<< HEAD
 
-DecisionMind AI is a decision-support application. The monorepo contains a React frontend, FastAPI API, PostgreSQL and Qdrant development services, a local persistent file-storage foundation, and the original project reference documents. The current product scope includes authentication, owner-scoped decisions, deterministic problem understanding, the Documents & Knowledge Base foundation, a validated Agent Factory, and a bounded LangGraph orchestration foundation.
+**An evidence-grounded Agentic Decision Intelligence Platform**
 
-## Prerequisites
+DecisionMind AI helps users work through questions and decisions. A user describes a task in normal language. The application understands the request, asks for important missing details, plans the work, uses available specialist capabilities, retrieves relevant evidence, checks claims where supported, and presents a result that can be saved and reviewed.
 
-- Windows 11 and VS Code
-- Git
-- Node.js 24 LTS and npm
-- Python 3.12
-- uv
-- Docker Desktop with WSL2 (for PostgreSQL, Qdrant, and `docker compose`)
+> **Project scope:** This repository documents **Main Phase 1** only. Main Phase 2 is a separate future development phase. This document does not claim that the complete long-term product is finished or certified for production use.
 
-See [docs/development/environment-setup.md](docs/development/environment-setup.md) for installation and troubleshooting details.
+## Contents
 
-## Repository structure
+1. [Project overview](#1-project-overview)
+2. [Main Phase 1 scope and features](#2-main-phase-1-scope-and-features)
+3. [Technology stack](#3-technology-stack)
+4. [Architecture](#4-architecture)
+5. [Project structure](#5-project-structure)
+6. [Requirements and prerequisites](#6-requirements-and-prerequisites)
+7. [Run the application on Windows](#7-run-the-application-on-windows)
+8. [Application URLs](#8-application-urls)
+9. [How to use the application](#9-how-to-use-the-application)
+10. [API overview](#10-api-overview)
+11. [Testing](#11-testing)
+12. [Security and configuration](#12-security-and-configuration)
+13. [Known limitations](#13-known-limitations)
+14. [Main Phase 2](#14-main-phase-2)
+15. [Project information](#15-project-information)
+
+---
+
+## 1. Project overview
+
+Some questions need more than a short chatbot response. They may require research, documents, calculations, multiple areas of expertise, and checks before a conclusion can be trusted.
+
+DecisionMind AI is designed to bring those steps into one application.
+
+### How it works
+
+1. **Understand the request:** identify intent, domain, and task complexity.
+2. **Find missing details:** ask clarification questions when essential information is missing.
+3. **Plan the work:** identify the capabilities needed for the task.
+4. **Execute the workflow:** coordinate available specialist tasks in the required order.
+5. **Retrieve information:** use relevant user-provided documents and configured public sources.
+6. **Check the result:** review claims, evidence, and calculations where supported.
+7. **Present an answer:** combine the available results into one response.
+8. **Save the work:** retain tasks and results so users can return to them.
+
+The workflow adapts to the request. A simple question receives a direct answer. A complex task may require specialist agents, evidence checks, and a structured result.
+
+Sources, calculations, agent contributions, and verification statuses are shown only when supported by actual application data.
+
+---
+
+## 2. Main Phase 1 scope and features
+
+Main Phase 1 establishes the core platform:
+
+- Authentication and protected access.
+- Natural-language intent, domain, and complexity analysis.
+- Clarification and task planning.
+- Meta-Agent planning and capability-aware routing.
+- Agent Factory and Agent Capability Registry.
+- Dependency-aware LangGraph workflow execution.
+- Specialist, Verification, and Critic task handling.
+- One bounded round of targeted re-analysis.
+- PDF, DOCX, TXT, MD, CSV, and XLSX processing.
+- PDF page-level provenance and citations.
+- Public webpage ingestion and configured public research.
+- Bounded GitHub repository import with commit and file provenance.
+- BGE-M3 embeddings, Qdrant retrieval, and optional cross-encoder reranking.
+- Deterministic CSV/XLSX calculations with row references.
+- Unsupported and conflicting claim handling.
+- PostgreSQL-backed tasks, workflow runs, events, evidence, and results.
+- History, Knowledge Base, Settings, profile, and product tour.
+- Three.js orbital visualization with reduced-motion and WebGL fallback support.
+
+Feature availability may depend on local configuration, external services, and the input provided.
+
+---
+
+## 3. Technology stack
+
+| Area | Technologies |
+|---|---|
+| Frontend | React 19, TypeScript, Vite, Tailwind CSS |
+| Frontend state and routing | React Router, TanStack Query, Zustand |
+| UI and animation | Motion, Lucide React, Three.js |
+| Backend | Python 3.12+, FastAPI, Pydantic v2 |
+| Database layer | SQLAlchemy 2, Alembic, psycopg |
+| Python dependency management | `uv` |
+| Agent orchestration | LangGraph, Meta-Agent, Router Agent, Agent Factory, Agent Capability Registry |
+| Local model runtime | Ollama |
+| Vector database | Qdrant |
+| Embeddings | BGE-M3 |
+| Optional reranking | Local cross-encoder reranking |
+| Relational database | PostgreSQL 17 |
+| Infrastructure | Docker Compose |
+
+The configured local chat model is `qwen3:4b`. The embedding model is `bge-m3`.
+
+---
+
+## 4. Architecture
+
+**Architecture diagram to be added**
+
+`[ADD MAIN PHASE 1 ARCHITECTURE DIAGRAM HERE]`
+
+At a high level:
+
+- **React frontend:** provides the user interface.
+- **FastAPI backend:** handles API requests, authentication, task processing, and workflow execution.
+- **Agent workflow layer:** plans and coordinates available specialist capabilities.
+- **Retrieval layer:** searches relevant evidence using embeddings and Qdrant.
+- **PostgreSQL:** stores application records and workflow information.
+- **Local file storage:** retains uploaded files and processed artifacts.
+- **Ollama:** provides local model inference where configured.
+
+This is a high-level explanation. Add the final architecture diagram and detailed design when ready.
+
+---
+
+## 5. Project structure
 
 ```text
-frontend/                 React + TypeScript + Vite application
-backend/                  FastAPI application and tests
-docs/reference/           Original project reference documents
-docs/architecture/        Architecture documentation
-docs/development/         Setup and development guides
-docs/decisions/           Architecture decision records
-scripts/                  Developer utility scripts
-.github/                  GitHub and Copilot configuration
-compose.yaml              Optional local Docker Compose services
+DecisionMindAI/
+├── backend/
+│   ├── app/
+│   │   ├── api/v1/routes/     API route modules
+│   │   ├── core/              Configuration and application exceptions
+│   │   ├── db/                Database setup and sessions
+│   │   ├── models/            Database models
+│   │   ├── schemas/           API request and response schemas
+│   │   ├── services/          Agents, RAG, documents, and workflows
+│   │   └── storage/           File-storage implementation
+│   ├── migrations/            Alembic database migrations
+│   ├── tests/                 Backend tests
+│   ├── pyproject.toml         Python dependencies and test settings
+│   └── uv.lock                Locked Python dependencies
+├── frontend/
+│   ├── src/
+│   │   ├── api/               Frontend API clients
+│   │   ├── components/        UI and Three.js components
+│   │   ├── features/          Feature logic and state
+│   │   ├── layouts/           Application layouts
+│   │   ├── pages/             Application pages
+│   │   ├── routes/            Route guards and routing
+│   │   └── test/              Frontend tests
+│   ├── package.json           Frontend scripts and dependencies
+│   └── package-lock.json      Locked frontend dependencies
+├── docs/
+│   ├── architecture/          Architecture documentation
+│   ├── development/           Setup and development guides
+│   └── reference/             Original project reference materials
+├── compose.yaml               Docker Compose services
+├── .env.example               Environment-variable template
+└── README.md                  Project documentation
 ```
 
-## Configure and start infrastructure
+Individual files and subfolders may change as development continues.
 
-Create a local environment file only if one does not already exist. Replace the sample PostgreSQL password with a strong local development password:
+---
+
+## 6. Requirements and prerequisites
+
+### Official project requirements
+
+`[ADD OFFICIAL PROJECT REQUIREMENTS HERE]`
+
+### Software for local development
+
+| Software | Why it is needed |
+|---|---|
+| Windows 11 | Development operating system |
+| Git | Clone and manage the repository |
+| Visual Studio Code | Open and edit the project |
+| Node.js 24 LTS and npm | Install and run the frontend |
+| Python 3.12 | Run the backend |
+| `uv` | Manage Python dependencies and commands |
+| Docker Desktop with WSL2 | Run PostgreSQL and Qdrant containers |
+| Ollama | Run local AI models |
+
+Configured Ollama models:
+
+- `qwen3:4b` — local chat generation.
+- `bge-m3` — text embeddings.
+
+---
+
+## 7. Run the application on Windows
+
+This guide uses **Windows 11, PowerShell, VS Code, Docker Desktop, and Ollama**.
+
+The local development setup runs the frontend and backend in separate terminals. PostgreSQL and Qdrant run in Docker.
+
+### Before starting
+
+1. Install the software listed above.
+2. Start Docker Desktop and wait until it is running.
+3. Install Ollama.
+4. Open the `DecisionMindAI` repository folder in VS Code.
+
+The **project root** is the folder containing `compose.yaml`, `backend`, and `frontend`.
+
+In the commands below, replace `<PROJECT_ROOT>` with the full path to that folder. For example: `C:\Projects\DecisionMindAI`.
+
+### Step 1 — Create the local environment file
+
+**Terminal:** PowerShell  
+**Location:** Project root — the folder containing `.env.example`
 
 ```powershell
-if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+if (-not (Test-Path .env)) {
+    Copy-Item .env.example .env
+}
 ```
 
-`.env` is ignored by Git. Never commit it or put real credentials in `.env.example`.
+Open `.env` in VS Code. Review the settings and provide local values for required credentials, PostgreSQL, Qdrant, Ollama, and the JWT secret.
 
-Start the backend, PostgreSQL, and Qdrant:
+Do not share `.env` or commit it to Git. The checked-in `.env.example` should contain placeholders, not real credentials.
+
+### Step 2 — Start PostgreSQL and Qdrant
+
+**Terminal:** PowerShell  
+**Location:** Project root
 
 ```powershell
-docker compose up --build -d postgres qdrant backend
+docker compose config --quiet
+docker compose up -d postgres qdrant
 docker compose ps
 ```
 
-PostgreSQL and Qdrant data persist in named Docker volumes. Database/vector ports are bound to loopback only.
+The checked-in Compose configuration maps PostgreSQL to `127.0.0.1:5433` and Qdrant to `http://127.0.0.1:6333`.
 
-Apply the current Alembic migrations from the running backend container:
+Make sure the PostgreSQL credentials in `.env` match the Compose configuration.
+
+### Step 3 — Check Ollama and install the models
+
+**Terminal:** PowerShell  
+**Location:** Any folder
 
 ```powershell
-docker compose exec backend uv run alembic upgrade head
+ollama --version
+ollama list
+ollama pull qwen3:4b
+ollama pull bge-m3
 ```
 
-See [docs/development/database-setup.md](docs/development/database-setup.md) for migrations, connectivity checks, and troubleshooting. Decision records and API behavior are documented in [docs/architecture/decision-management.md](docs/architecture/decision-management.md).
+Ollama may already be running in the background on Windows. If it is not running, start it with:
 
-To stop the services without deleting persistent data:
+```powershell
+ollama serve
+```
+
+Keep Ollama available while using features that depend on local model inference or embeddings.
+
+### Step 4 — Install backend dependencies
+
+**Terminal:** PowerShell — Backend  
+**Location:** `<PROJECT_ROOT>\backend`
+
+```powershell
+Set-Location "<PROJECT_ROOT>\backend"
+uv sync --python 3.12
+```
+
+### Step 5 — Apply database migrations
+
+**Terminal:** PowerShell — Backend  
+**Location:** `<PROJECT_ROOT>\backend`
+
+```powershell
+uv run alembic upgrade head
+```
+
+This applies the available database migrations. If it fails, check that PostgreSQL is running and the database connection settings are correct.
+
+### Step 6 — Install frontend dependencies
+
+**Terminal:** PowerShell — Frontend  
+**Location:** `<PROJECT_ROOT>\frontend`
+
+```powershell
+Set-Location "<PROJECT_ROOT>\frontend"
+npm ci
+```
+
+### Step 7 — Start the backend
+
+**Terminal:** PowerShell — Backend  
+**Location:** `<PROJECT_ROOT>\backend`
+
+```powershell
+uv run uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
+```
+
+Keep this terminal open. The backend is available at `http://127.0.0.1:8000`.
+
+### Step 8 — Start the frontend
+
+**Terminal:** PowerShell — Frontend  
+**Location:** `<PROJECT_ROOT>\frontend`
+
+```powershell
+npm run dev
+```
+
+Keep this terminal open. Vite is configured to use port `5173`.
+
+### Step 9 — Open the application
+
+Open a browser and visit:
+
+**<http://localhost:5173>**
+
+### Terminals and services that should remain running
+
+| Service | Where it runs |
+|---|---|
+| PostgreSQL | Docker container |
+| Qdrant | Docker container |
+| Ollama | Local Ollama service |
+| Backend | VS Code backend terminal |
+| Frontend | VS Code frontend terminal |
+
+Do not close the backend or frontend terminals while using the application.
+
+### Optional — Run the application using Docker Compose
+
+**Terminal:** PowerShell  
+**Location:** Project root
+
+```powershell
+docker compose up --build -d postgres qdrant backend frontend
+docker compose ps
+```
+
+Stop the Compose services with:
 
 ```powershell
 docker compose down
 ```
 
-## Frontend
+This preserves named volumes. Do not use `docker compose down -v` unless you intentionally want to delete persistent Docker volume data.
+
+Use either the local backend/frontend process setup or the Dockerized application setup. Do not start both versions on the same ports at the same time.
+
+### Common setup problems
+
+| Problem | What to check |
+|---|---|
+| A port is already in use | Check ports 5173, 8000, 5433, and 6333. Stop the process using the required port. |
+| Wrong Python version | Use Python 3.12 and run `uv sync --python 3.12` from `backend`. |
+| Frontend dependency issue | Use Node.js 24 LTS and run `npm ci` from `frontend`. |
+| Database connection fails | Check Docker service status and PostgreSQL values in `.env`. |
+| Ollama is unavailable | Check that Ollama is running and the required models are installed. |
+| Qdrant is unavailable | Check the Qdrant container and configured local URL. |
+| Frontend cannot reach backend | Check `VITE_API_BASE_URL`, expected to be `http://localhost:8000/api/v1`, and the configured CORS origins. |
+
+---
+
+## 8. Application URLs
+
+| Service | Local address |
+|---|---|
+| Frontend | `http://localhost:5173` |
+| Backend | `http://127.0.0.1:8000` |
+| API health | `http://127.0.0.1:8000/api/v1/health` |
+| Infrastructure health | `http://127.0.0.1:8000/api/v1/health/infrastructure` |
+| Swagger API documentation | `http://127.0.0.1:8000/docs` |
+| ReDoc | `http://127.0.0.1:8000/redoc` |
+| PostgreSQL | `127.0.0.1:5433` |
+| Qdrant API | `http://127.0.0.1:6333` |
+
+If the frontend does not open, check its terminal. If the page opens but API requests fail, check the backend terminal and API configuration.
+
+---
+
+## 9. How to use the application
+
+1. Open the frontend and register or log in.
+2. Create a new task.
+3. Describe your question or decision in normal language.
+4. Attach relevant files or add a public source when needed.
+5. Answer essential clarification questions.
+6. Skip optional questions when that option is available.
+7. Review the task understanding and confirm when asked.
+8. Allow the workflow to execute.
+9. Read the final answer.
+10. Open Evidence Explorer to inspect available sources, passages, page references, and claim status.
+11. Use History to reopen saved tasks and results.
+12. Use Knowledge Base to manage uploaded documents.
+
+The result format depends on the task. A simple question should not be forced into a long decision report.
+
+---
+
+## 10. API overview
+
+The backend API uses the `/api/v1` prefix.
+
+| API area | Main route group or purpose |
+|---|---|
+| Health | `/health`, `/health/infrastructure` |
+| Authentication | `/auth/register`, `/auth/login`, `/auth/me`, `/auth/refresh`, `/auth/logout`, password reset routes |
+| Tasks | `/intelligence/tasks` and related planning and clarification routes |
+| Evidence and research | `/intelligence/retrieval`, `/intelligence/research`, document indexing, and dataset analysis |
+| Workflows | `/workflows/runs` and related run, task, event, and resume routes |
+| Agent Factory | `/agent-factory/capabilities` and related configuration and validation routes |
+| Decisions | `/decisions` and related decision understanding and submission routes |
+| Results | Decision result, evidence, and action-plan routes |
+| Knowledge Base | `/knowledge-documents` and related processing, download, attachment, and deletion routes |
+
+For exact request and response details, open Swagger at `http://127.0.0.1:8000/docs` while the backend is running.
+
+Protected endpoints require authentication and apply ownership checks.
+
+---
+
+## 11. Testing
+
+Run commands from the correct folder. Integration tests must use a separate disposable test database, not the normal development database.
+
+### Backend tests
+
+**Terminal:** PowerShell  
+**Location:** `<PROJECT_ROOT>\backend`
 
 ```powershell
-Set-Location frontend
-npm ci
-npm run dev
+Set-Location "<PROJECT_ROOT>\backend"
+uv run pytest
 ```
 
-Open <http://localhost:5173>. To verify a production build:
+Previously recorded result: **257 passed, 6 skipped**.
+
+### Frontend tests
+
+**Terminal:** PowerShell  
+**Location:** `<PROJECT_ROOT>\frontend`
+
+```powershell
+Set-Location "<PROJECT_ROOT>\frontend"
+npm test
+```
+
+Previously recorded result: **69 tests passed across 16 test files**.
+
+### Frontend production build
+
+**Terminal:** PowerShell  
+**Location:** `<PROJECT_ROOT>\frontend`
 
 ```powershell
 npm run build
 ```
 
-## Backend
+The previously recorded build passed with an existing Rollup large-chunk warning.
 
-From the repository root:
+### PostgreSQL integration test
 
-```powershell
-Set-Location backend
-uv sync --python 3.12
-uv run uvicorn app.main:app --reload
-```
+Use a disposable PostgreSQL database only.
 
-The API listens at <http://localhost:8000>. PostgreSQL is published at `127.0.0.1:5433` for locally run backend processes. Test the health endpoint at <http://localhost:8000/api/v1/health>:
+**Terminal:** PowerShell  
+**Location:** `<PROJECT_ROOT>\backend`
 
 ```powershell
-Invoke-RestMethod http://localhost:8000/api/v1/health
+$env:TEST_DATABASE_URL = "postgresql+psycopg://<user>:<password>@127.0.0.1:55432/<disposable_database>"
+uv run pytest tests/test_workflow_postgres_integration.py -q
+Remove-Item Env:TEST_DATABASE_URL
 ```
 
-Expected JSON:
+Previously recorded result: **1 passed**.
 
-```json
-{
-  "status": "healthy",
-  "service": "DecisionMind AI API"
-}
-```
+### Live RAG integration tests
 
-Run backend tests with:
+Start Ollama, Qdrant, and the required local models first.
+
+**Terminal:** PowerShell  
+**Location:** `<PROJECT_ROOT>\backend`
 
 ```powershell
-uv run pytest
+uv run pytest tests/test_intelligence_live.py -q
 ```
 
-The infrastructure health endpoint at <http://localhost:8000/api/v1/health/infrastructure> reports the API, PostgreSQL, and Qdrant statuses. It returns HTTP 503 if either dependency is unavailable. Authenticated decision endpoints are under `/api/v1/decisions`; the frontend provides new-decision, decision-history, and decision-detail pages.
+Previously recorded result: **2 passed**.
 
-## Documents and Knowledge Base
-
-The protected Knowledge Base route (`/knowledge-base`) accepts PDF, DOCX, TXT, MD, CSV, and XLSX files. Document text is extracted into bounded provenance-aware chunks; datasets receive bounded metadata summaries. Files and processed artifacts persist in the existing `backend_storage` volume, while document metadata and draft decision associations are stored in PostgreSQL. Use the existing `.env` setting `MAX_UPLOAD_FILE_SIZE_BYTES` to configure the upload bound. Apply the additive migration with `docker compose exec -T backend uv run alembic upgrade head`. See [docs/development/knowledge-base.md](docs/development/knowledge-base.md) for API, limits, and testing details.
-
-Supported text documents can be indexed with local BGE-M3 embeddings in Qdrant. Retrieval filters by owner and decision attachments, then applies the configured local cross-encoder when available. CSV/XLSX data uses deterministic Python analysis. If Ollama, Qdrant, or the reranker is unavailable, the application reports the limitation instead of fabricating results.
-
-New tasks can also import public webpage URLs, YouTube transcripts when the video exposes captions, and a bounded selection of text files from public GitHub repositories. YouTube transcript timestamps and GitHub file paths are retained as source provenance. GitHub imports are always identified as selected-file snapshots, not complete repository copies, and any omitted eligible files are reported. Private repositories, videos without available transcripts, and repositories whose tree exceeds the safe response limit cannot be imported. Source fetching validates public destinations and redirects. Public research is enabled by default with OpenAlex; broader Tavily search is optional.
-
-## Persistent storage
-
-Local backend runs use `FILE_STORAGE_ROOT` (default `./data`) with separate `original_uploads/` and `processed_artifacts/` directories. Compose uses a named `backend_storage` volume. See [docs/architecture/storage-architecture.md](docs/architecture/storage-architecture.md).
-
-## Project scope
-
-Sub-phases 1.1–1.6.1 establish the repository, storage, authentication, and owner-scoped decision management. Sub-phase 1.7 adds deterministic problem understanding, information-gap discovery, adaptive follow-up questions, review, and explicit readiness confirmation. Sub-phase 1.8 adds bounded file processing and owner-scoped document associations. See [docs/development/problem-understanding.md](docs/development/problem-understanding.md) and [docs/development/knowledge-base.md](docs/development/knowledge-base.md) for their scope and APIs.
-
-Problem understanding uses transparent rules and user-provided data; it does not call an LLM or fabricate semantic analysis. The Agent Factory validates problem-specific specialist definitions and capability requests. LangGraph coordinates owner-scoped workflow tasks and capability handlers. The intelligence batch adds local inference, owner-scoped evidence retrieval and deterministic analysis. The final synthesis layer creates a versioned, evidence-grounded result and editable action plan without claiming action execution or guaranteed correctness.
-
-## Local intelligence batch
-
-Sub-phases 1.12–1.14 add an Ollama provider abstraction, a Qdrant evidence
-retrieval service, an owner-scoped research provider interface, deterministic
-CSV/XLSX analysis, dynamic capability handlers, criticism and verification
-contracts. Ollama is optional; unavailable models produce clear
-`NOT_CONFIGURED` or 503 states and never trigger paid inference or fabricated
-success.
-
-Configure local Ollama and zero-cost optional research in
-[llm-inference.md](docs/development/llm-inference.md),
-[rag-and-research.md](docs/development/rag-and-research.md), and
-[analysis-and-verification.md](docs/development/analysis-and-verification.md).
-
-## Dynamic Agent Factory
-
-Authenticated configuration endpoints under `/api/v1/agent-factory` list and inspect registered capabilities and validate team specifications. The Meta-Agent can propose a decision-specific team using only enabled capabilities with implemented handlers; the server independently validates capability contracts, permissions, dependencies, and team limits. Professional roles are generated for the problem rather than selected from a hardcoded role catalogue. If local inference is unavailable, automatic planning returns an explicit unavailable response rather than a preset team. See [docs/development/agent-factory.md](docs/development/agent-factory.md) for request shapes, safety limits, permissions, and examples.
-
-## LangGraph orchestration and Decision Workspace
-
-Authenticated workflow APIs under `/api/v1/workflows` persist owner-scoped runs, per-agent tasks, and status events for draft decisions whose understanding is current and explicitly confirmed. LangGraph `Send` dispatches dependency-ready tasks with bounded concurrency; capability execution is restricted to server-registered handlers and validated contracts. The normal workflow action plans and starts a team automatically; manual JSON configuration and detailed capability metadata remain under advanced details. Workflow creation returns the persisted pending state while execution continues as a response background task. A WebSocket subscription streams persisted PostgreSQL events and resynchronizes state after reconnecting.
-
-Professional roles remain decision-specific rather than selected from a fixed catalogue. Evidence-grounded synthesis persists versioned results and editable action plans; a recommendation is withheld unless there are approved source references and an independent verification output that confirms references, objective, constraints, and consistency. Insufficient results remain `PARTIAL` or `BLOCKED`. Trust is shown as qualitative evidence/data/reasoning/consistency labels, not a confidence percentage. Decision owners can review/approve results and record reported outcomes; these controls do not execute actions or guarantee correctness. See [docs/development/langgraph-orchestration.md](docs/development/langgraph-orchestration.md), [docs/development/intelligence-workspace.md](docs/development/intelligence-workspace.md), and [docs/architecture/phase1-architecture.md](docs/architecture/phase1-architecture.md).
-
-General tasks use a conversation-first workspace with task-scoped follow-up questions, persisted user clarifications, previous-result preservation on continuation, and actual workflow activity. The question lifecycle and API revision contract are documented in [docs/development/general-task-conversations.md](docs/development/general-task-conversations.md).
-
-## Backend conventions
-
-The FastAPI foundation, Agent Factory, and LangGraph orchestration are documented in [docs/development/backend-architecture.md](docs/development/backend-architecture.md), [docs/development/agent-factory.md](docs/development/agent-factory.md), and [docs/development/langgraph-orchestration.md](docs/development/langgraph-orchestration.md). Backend setup and testing details are in [docs/development/database-setup.md](docs/development/database-setup.md).
-
-Authentication is documented in [docs/architecture/authentication-architecture.md](docs/architecture/authentication-architecture.md) and [docs/development/authentication-setup.md](docs/development/authentication-setup.md). The frontend structure is documented in [docs/architecture/frontend-architecture.md](docs/architecture/frontend-architecture.md).
-=======
-### Multi-Agent Decision Intelligence Platform
-
-**Status:** In Development
-
-DecisionMind AI is an AI-powered decision-support platform designed to help users analyze complex problems, evaluate possible outcomes, and make informed decisions using multiple AI agents, Large Language Models (LLMs), Retrieval-Augmented Generation (RAG), Machine Learning, and simulation.
-
-## Problem Statement
-
-Complex decisions often require information retrieval, data analysis, prediction, comparison of alternatives, and verification. Performing these tasks manually can be time-consuming and may lead to incomplete or poorly supported decisions.
-
-## Proposed Solution
-
-DecisionMind AI aims to coordinate specialized AI agents that work together to understand a problem, retrieve relevant evidence, perform data analysis and predictions, evaluate possible scenarios, and generate recommendations supported by evidence and reasoning.
-
-## Key Capabilities
-
-- **Dynamic Multi-Agent Architecture:** Route tasks to appropriate agents using LangGraph, with an Agent Capability Registry and Meta-Agent.
-- **Retrieval-Augmented Generation:** Retrieve relevant information using Qdrant, BGE-M3 embeddings, and cross-encoder reranking.
-- **Prediction and Simulation:** Use XGBoost, PyTorch, What-if analysis, and Monte Carlo simulation to evaluate potential outcomes.
-- **Verification and Trust:** Use Critic and Verification Agents, NLI-based entailment checking, and risk assessment to evaluate recommendations.
-- **Decision Memory:** Maintain relevant decision history to support future analysis and recommendation recalibration.
-
-## Proposed Workflow
-
-1. User submits a problem and relevant data.
-2. Router Agent analyzes the request and identifies the required capabilities.
-3. Specialized agents perform relevant retrieval, analysis, prediction, or simulation tasks.
-4. Verification components evaluate evidence and the consistency of the results.
-5. The system synthesizes the findings into a recommendation with supporting reasoning.
-
-## Technology Stack
-
-| Component | Technology |
-|---|---|
-| Multi-agent orchestration | LangGraph |
-| Language model | To be finalized |
-| Retrieval and vector database | RAG, Qdrant |
-| Embeddings and reranking | BGE-M3, cross-encoder |
-| Machine Learning | XGBoost |
-| Deep Learning | PyTorch |
-| Simulation | Python, What-if analysis, Monte Carlo simulation |
-| Verification | NLI-based entailment checking |
-
-## Development Status
-
-This project is under active development. The architecture, core capabilities, and implementation are being developed iteratively. Features will be documented as they are implemented and tested.
-
-## Planned Development Roadmap
-
-- [ ] Establish the core application architecture.
-- [ ] Implement multi-agent routing and workflow orchestration.
-- [ ] Integrate document retrieval and RAG.
-- [ ] Add prediction and simulation capabilities.
-- [ ] Implement verification and risk assessment.
-- [ ] Integrate decision memory.
-- [ ] Test the complete workflow and document evaluation results.
-
-## Project Goal
-
-To develop a structured, evidence-oriented AI decision-support system that combines retrieval, prediction, simulation, and verification rather than relying solely on a single LLM response.
+These are historical acceptance results. Run the commands on the current machine to verify the current code and environment. Browser acceptance is separate from automated tests.
 
 ---
 
-**Note:** This repository represents an ongoing academic major project. Implementation status and evaluation results will be updated as development progresses.
->>>>>>> 383df3c91f1e1935abb6c571a9eff49f25bef502
+## 12. Security and environment settings
+
+- Keep credentials and secrets in the local `.env` file.
+- Never commit `.env`, passwords, JWT secrets, private uploads, database files, or local storage.
+- Use `.env.example` as a template only.
+- Protected tasks and workflow resources apply ownership checks.
+- Qdrant retrieval is filtered by owner and attached document IDs.
+- Knowledge Base deletion is intended to remove matching database records and document vectors.
+- Public research is separate from private Knowledge Base document contents.
+
+Environment settings cover authentication, CORS and cookies, PostgreSQL, Qdrant, file storage, Ollama, reranking, and public research. Check `.env.example` for the variable names used by this repository.
+
+---
+
+## 13. Known limitations
+
+- Public research depends on internet access and provider configuration.
+- Verification quality depends on the quality and quantity of available evidence.
+- Model interpretation is not the same as an independently verified fact.
+- GitHub import is bounded and does not claim to analyse every file in every repository.
+- Private or unavailable external sources cannot be treated as successfully ingested.
+- Browser acceptance should be repeated after major application or infrastructure changes.
+- This README is not a production-readiness certification.
+- YouTube integration is outside the scope of this audit and is not documented as a verified capability.
+
+---
+
+## 14. Main Phase 2
+
+**Main Phase 2 is a separate future development phase. It is not claimed as completed or implemented in this Main Phase 1 repository documentation.**
+
+Add Phase 2 goals, requirements, architecture, and features here only after they are finalized and implemented. Planned work must not be presented as an existing feature.
+
+---
+
+## 15. Project information
+
+**Project name:** DecisionMind AI  
+**Documented scope:** Main Phase 1
+
+### Author and academic details
+
+`[ADD AUTHOR NAME(S), INSTITUTION, DEPARTMENT, SUPERVISOR, AND ACADEMIC YEAR HERE]`
+
+### License
+
+No software license is currently declared in the repository. Add a license only after the project owner has selected the appropriate terms.
+
+---
+
+**End of Main Phase 1 documentation.**

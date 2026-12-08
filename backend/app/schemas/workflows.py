@@ -80,6 +80,7 @@ class WorkflowSummaryResponse(StrictModel):
 class WorkflowResponse(WorkflowSummaryResponse):
     max_retries: int
     max_concurrency: int
+    critic_reanalysis: dict[str, Any] | None = None
     tasks: list[WorkflowTaskResponse]
 
 

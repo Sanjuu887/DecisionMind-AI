@@ -4,7 +4,13 @@ import logging
 import re
 from typing import Literal
 
-from app.schemas.tasks import TaskInformationState, TaskIntent, TaskType
+from app.schemas.tasks import (
+    TaskComplexity,
+    TaskDomain,
+    TaskInformationState,
+    TaskIntent,
+    TaskType,
+)
 from app.services.capability_registry import CapabilityRegistry
 from app.services.intelligence import InferenceService
 
@@ -99,6 +105,11 @@ _NOT_DECIDED_MARKERS = re.compile(
     r"|\bno\b.{0,45}\b(?:decided|chosen|selected|picked)\b",
     re.I,
 )
+_COMPLEXITY_MARKERS = re.compile(
+    r"\b(?:roadmap|rollout|multi[- ]step|end[- ]to[- ]end|comprehensive|"
+    r"long[- ]term|strategy|optimi[sz]e|scalable|phased)\b",
+    re.I,
+)
 _CANNOT_PROVIDE_MARKERS = re.compile(
     r"\b(?:not available|unavailable|cannot provide|can't provide|can not provide|"
     r"unable to provide|do not have|don't have|does not have|doesn't have)\b"
@@ -110,6 +121,116 @@ _UNKNOWN_MARKERS = re.compile(
     r"not specified|haven't determined|have not determined)\b",
     re.I,
 )
+_DOMAIN_KEYWORDS: dict[TaskDomain, tuple[str, ...]] = {
+    "BUSINESS": (
+        "business",
+        "startup",
+        "start-up",
+        "company",
+        "entrepreneur",
+        "venture",
+        "revenue",
+        "customer",
+        "market",
+    ),
+    "FINANCE": (
+        "finance",
+        "financial",
+        "budget",
+        "cost",
+        "price",
+        "pricing",
+        "investment",
+        "loan",
+        "cash flow",
+        "funding",
+        "capital",
+        "profit",
+        "portfolio",
+        "revenue",
+    ),
+    "EDUCATION": (
+        "education",
+        "student",
+        "school",
+        "teacher",
+        "curriculum",
+        "classroom",
+        "college",
+    ),
+    "TECHNOLOGY": (
+        "technology",
+        "software",
+        "platform",
+        "system",
+        "technical",
+        "cloud",
+        "api",
+        "database",
+        "artificial intelligence",
+        "machine learning",
+        "developer",
+        "coding",
+    ),
+    "CAREER": (
+        "career",
+        "employment",
+        "job",
+        "hiring",
+        "hire",
+        "salary",
+        "resume",
+        "interview",
+        "promotion",
+        "profession",
+    ),
+    "MARKETING": (
+        "marketing",
+        "campaign",
+        "brand",
+        "seo",
+        "social media",
+        "advertising",
+        "lead generation",
+        "customer acquisition",
+        "audience",
+    ),
+    "OPERATIONS": (
+        "operations",
+        "supply chain",
+        "staffing",
+        "workflow",
+        "capacity",
+        "logistics",
+        "inventory",
+        "manufacturing",
+    ),
+    "RESEARCH": (
+        "research",
+        "literature review",
+        "peer reviewed",
+        "scholarly",
+        "study",
+        "research gap",
+    ),
+    "HEALTHCARE": (
+        "healthcare",
+        "health care",
+        "patient",
+        "clinical",
+        "treatment",
+        "medical",
+        "diagnosis",
+    ),
+    "AGRICULTURE": (
+        "agriculture",
+        "farm",
+        "crop",
+        "soil",
+        "irrigation",
+        "harvest",
+    ),
+}
 
 
 class TaskIntentClassifier:
@@ -140,6 +261,8 @@ class TaskIntentClassifier:
         if self.is_simple_factual_question(cleaned_prompt):
             return TaskIntent(
                 task_type="PROBLEM_SOLVING",
+                complexity="SIMPLE",
+                domains=self.detect_domains(cleaned_prompt, "PROBLEM_SOLVING"),
                 title=cleaned_prompt[:200].strip(),
                 goal=cleaned_prompt,
                 required_capabilities=(
@@ -181,7 +304,8 @@ class TaskIntentClassifier:
                     "provide. Mark each as REQUIRED only when work cannot meaningfully "
                     "proceed without it; otherwise mark OPTIONAL. Do not infer values or "
                     "uncertainty absent from the user's words. Never invent missing facts "
-                    "or alternatives.\n"
+                    "or alternatives. Identify task complexity and all materially "
+                    "relevant domains; do not force a single domain when multiple apply.\n"
                     f"User task: {cleaned_prompt}\n"
                     f"Additional context: {context or ''}"
                     f"{attachment_context}"
@@ -215,6 +339,13 @@ class TaskIntentClassifier:
                 if intent.required_capabilities
                 else policy_capabilities
             )
+            detected_domains = self.detect_domains(task_context, policy_type)
+            complexity = self._complexity(
+                cleaned_prompt,
+                policy_type,
+                detected_domains,
+                grounded_alternatives,
+            )
             mandatory_capabilities: list[str] = []
             if policy_type == "RESEARCH":
                 mandatory_capabilities.extend(["evidence_retrieval", "verification"])
@@ -226,6 +357,8 @@ class TaskIntentClassifier:
                 mandatory_capabilities.extend(
                     ["alternative_comparison", "verification"]
                 )
+            if complexity == "COMPLEX":
+                mandatory_capabilities.append("critic_review")
             normalized_capabilities = list(
                 dict.fromkeys(
                     [
@@ -252,6 +385,8 @@ class TaskIntentClassifier:
             ]
             intent = TaskIntent(
                 task_type=policy_type,
+                complexity=complexity,
+                domains=detected_domains,
                 title=intent.title,
                 goal=intent.goal,
                 entities=intent.entities,
@@ -283,6 +418,56 @@ class TaskIntentClassifier:
             _SIMPLE_FACTUAL_QUESTION.search(cleaned)
             and not _COMPLEX_QUESTION_MARKERS.search(cleaned)
         )
+
+    @staticmethod
+    def detect_domains(text: str, task_type: TaskType) -> list[TaskDomain]:
+        normalized = text.casefold()
+        scores = {
+            domain: sum(
+                len(
+                    re.findall(
+                        rf"(?<!\w){re.escape(keyword)}(?!\w)",
+                        normalized,
+                    )
+                )
+                for keyword in keywords
+            )
+            for domain, keywords in _DOMAIN_KEYWORDS.items()
+        }
+        domains = [
+            domain
+            for domain, score in sorted(
+                scores.items(),
+                key=lambda item: (-item[1], item[0]),
+            )
+            if score > 0
+        ][:6]
+        if domains:
+            return domains
+        if task_type in {"DECISION", "COMPARISON", "PLANNING"}:
+            return ["GENERAL_DECISION"]
+        return ["GENERAL"]
+
+    @staticmethod
+    def _complexity(
+        prompt: str,
+        task_type: TaskType,
+        domains: list[TaskDomain],
+        alternatives: list[str],
+    ) -> TaskComplexity:
+        if TaskIntentClassifier.is_simple_factual_question(prompt):
+            return "SIMPLE"
+        if (
+            task_type in {"DECISION", "RESEARCH", "COMPARISON", "DATA_ANALYSIS"}
+            or len(domains) > 1
+            or len(alternatives) > 1
+            or (
+                task_type == "PLANNING"
+                and _COMPLEXITY_MARKERS.search(prompt)
+            )
+        ):
+            return "COMPLEX"
+        return "MODERATE"
 
     @staticmethod
     def extract_information_states(text: str) -> list[TaskInformationState]:
@@ -514,15 +699,22 @@ class TaskIntentClassifier:
             missing.append(
                 "Relevant source documents or datasets, if the user wants them considered."
             )
+        alternatives = self.grounded_alternatives(
+            self.extract_alternatives(f"{prompt}\n{context or ''}"),
+            f"{prompt}\n{context or ''}",
+        )
+        domains = self.detect_domains(text, task_type)
+        complexity = self._complexity(prompt, task_type, domains, alternatives)
+        if complexity == "COMPLEX" and "critic_review" in available:
+            candidates.append("critic_review")
         return TaskIntent(
             task_type=task_type,
+            complexity=complexity,
+            domains=domains,
             title=title,
             goal=prompt,
             required_capabilities=candidates,
-            alternatives=self.grounded_alternatives(
-                self.extract_alternatives(f"{prompt}\n{context or ''}"),
-                f"{prompt}\n{context or ''}",
-            ),
+            alternatives=alternatives,
             attachment_need=attachment_need,
             missing_information=missing,
             information_states=self.extract_information_states(

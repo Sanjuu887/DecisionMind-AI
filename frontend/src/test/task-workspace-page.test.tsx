@@ -56,6 +56,8 @@ const task: GeneralTask = {
   result: null,
   intent: {
     task_type: "PLANNING",
+    complexity: "MODERATE",
+    domains: ["CAREER"],
     title: "Prepare a career plan",
     goal: "Prepare a practical plan from the information provided.",
     entities: [],
@@ -652,6 +654,23 @@ describe("TaskWorkspacePage", () => {
             reference: pdfReference,
           },
         ],
+        claim_evidence: [
+          {
+            claim: "Coffee cart annual license fee: $750.",
+            claim_type: "FACTUAL",
+            verification_status: "SINGLE_SOURCE",
+            supporting_sources: [
+              {
+                source_id: pdfReference,
+                title: "coffee-cart-evidence.pdf",
+                source_type: "pdf_page",
+                location: { source: "pdf_page", page: 2 },
+                passage:
+                  "Coffee cart annual license fee: $750. This fee applies to the mobile cart permit only.",
+              },
+            ],
+          },
+        ],
         sources: [
           {
             reference,
@@ -664,9 +683,16 @@ describe("TaskWorkspacePage", () => {
             reference: pdfReference,
             title: "coffee-cart-evidence.pdf",
             source_type: "pdf_page",
-            location: { source: "pdf_page", page: 1 },
+            location: { source: "pdf_page", page: 2 },
             excerpt:
               "Coffee cart annual license fee: $750. This fee applies to the mobile cart permit only.",
+          },
+          {
+            reference: pdfReference,
+            title: "coffee-cart-evidence.pdf",
+            source_type: "pdf_page",
+            location: { source: "pdf_page", page: 1 },
+            excerpt: "An unrelated page-one detail.",
           },
         ],
       },
@@ -740,7 +766,13 @@ describe("TaskWorkspacePage", () => {
     expect(screen.getByRole("region", { name: "Key Findings" })).toBeInTheDocument();
     expect(screen.getByText("Recommended Next Steps")).toBeInTheDocument();
     expect(screen.getByRole("region", { name: "Evidence Explorer" })).toBeInTheDocument();
-    expect(screen.getByText(/Page: 1/)).toBeInTheDocument();
+    expect(screen.getByText(/Page: 2/)).toBeInTheDocument();
+    expect(
+      screen.getByText(/Coffee cart annual license fee: \$750\. This fee applies/),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("Source type: Pdf Page"),
+    ).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "County food cart licensing" })).toHaveAttribute(
       "href",
       "https://multco.us/health/food-carts",

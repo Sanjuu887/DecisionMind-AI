@@ -203,16 +203,19 @@ class CapabilityExecutor:
                 specification.resource_constraints.max_output_tokens,
                 "capability output",
             )
-            if any(
-                reference not in context.allowed_evidence_references
+            unapproved_references = [
+                reference
+                for reference in result.evidence_references
+                if reference not in context.allowed_evidence_references
                 and not (
                     capability_id == "evidence_retrieval"
                     and _matches_retrieved_url_evidence(result.output, reference)
                 )
-                for reference in result.evidence_references
-            ):
+            ]
+            if unapproved_references:
                 raise CapabilityContractError(
-                    "The capability returned an unapproved evidence reference"
+                    "The capability returned an unapproved evidence reference: "
+                    + ", ".join(sorted(set(unapproved_references)))
                 )
             overlapping_keys = combined_output.keys() & result.output.keys()
             if overlapping_keys:

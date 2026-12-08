@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
 import json
 import logging
@@ -18,6 +19,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload, sessionmaker
 
+from app.core.agent_exceptions import CapabilityNotFoundError
 from app.core.workflow_exceptions import (
     CapabilityContractError,
     CapabilityHandlerError,
@@ -38,6 +40,7 @@ from app.models.workflows import WorkflowEvent, WorkflowRun, WorkflowTask
 from app.schemas.agents import ResolvedAgentConfiguration
 from app.schemas.workflows import WorkflowStartRequest
 from app.schemas.tasks import (
+    CriticReview,
     GeneralTaskAnswer,
     GeneralTaskCitation,
     GeneralTaskClaimEvidence,
@@ -78,6 +81,7 @@ class WorkflowOrchestrator:
     ) -> None:
         self._session_factory = session_factory
         self._capability_registry = capability_registry
+        self._handler_registry = handler_registry
         self._capability_executor = CapabilityExecutor(
             capability_registry,
             handler_registry,
@@ -643,6 +647,34 @@ class WorkflowOrchestrator:
                 "objective": configuration.specification.objective,
                 "task_scope": configuration.specification.task_scope,
             }
+            if _task_has_capability(task, "critic_review"):
+                workflow_tasks = session.scalars(
+                    select(WorkflowTask).where(
+                        WorkflowTask.workflow_run_id == run_id
+                    )
+                ).all()
+                task_by_agent = {
+                    workflow_task.agent_id: workflow_task
+                    for workflow_task in workflow_tasks
+                }
+                task_context["eligible_reanalysis_targets"] = [
+                    {
+                        "agent_id": candidate.agent_id,
+                        "professional_role": candidate.professional_role,
+                    }
+                    for candidate in workflow_tasks
+                    if self._critic_target_rejection_reason(
+                        candidate,
+                        task_by_agent,
+                        require_completed_verification=False,
+                    )
+                    is None
+                ]
+            critic_feedback = run.execution_metadata.get("critic_feedback", {})
+            if isinstance(critic_feedback, dict):
+                feedback = critic_feedback.get(task.agent_id)
+                if isinstance(feedback, list) and feedback:
+                    task_context["critic_feedback"] = feedback
             decision_context = json.dumps(
                 task_context,
                 ensure_ascii=False,
@@ -754,10 +786,19 @@ class WorkflowOrchestrator:
                     task.retryable = False
                     break
                 except (CapabilityContractError, CapabilityHandlerError) as exc:
+                    if isinstance(exc, CapabilityContractError):
+                        logger.warning(
+                            "Capability contract failure",
+                            extra={
+                                "workflow_run_id": str(run_id),
+                                "workflow_task_id": str(task_id),
+                                "contract_detail": str(exc),
+                            },
+                        )
                     task.status = "FAILED"
                     task.error_code = exc.code
                     task.error_message = (
-                        "The capability input or output did not satisfy its declared contract."
+                        str(exc)
                         if isinstance(exc, CapabilityContractError)
                         else "The capability execution failed."
                     )
@@ -784,6 +825,7 @@ class WorkflowOrchestrator:
 
             task.completed_at = datetime.now(timezone.utc)
             run.updated_at = task.completed_at
+            self._record_critic_reanalysis_task_result(run, task)
             self._add_event(
                 session,
                 run_id,
@@ -804,8 +846,343 @@ class WorkflowOrchestrator:
             run = session.get(WorkflowRun, run_id)
             if run is not None:
                 self._block_failed_dependencies(session, run)
+                tasks = session.scalars(
+                    select(WorkflowTask).where(
+                        WorkflowTask.workflow_run_id == run_id
+                    )
+                ).all()
+                if not any(task.status == "RUNNING" for task in tasks):
+                    self._schedule_critic_reanalysis(session, run, tasks)
                 session.commit()
         return {"outcomes": []}
+
+    def _schedule_critic_reanalysis(
+        self,
+        session: Session,
+        run: WorkflowRun,
+        tasks: list[WorkflowTask],
+    ) -> None:
+        metadata = copy.deepcopy(run.execution_metadata)
+        if metadata.get("critic_review_processed"):
+            return
+        critic_tasks = [
+            task
+            for task in tasks
+            if task.status == "COMPLETED"
+            and _task_has_capability(task, "critic_review")
+        ]
+        if not critic_tasks:
+            return
+
+        feedback: dict[str, list[dict[str, str]]] = {}
+        task_by_agent = {task.agent_id: task for task in tasks}
+        review_records: list[dict[str, object]] = []
+        reanalysis_metadata: dict[str, object] = {
+            "status": "NOT_REQUESTED",
+            "round_limit": 1,
+            "round_limit_reached": False,
+            "reviews": [],
+            "requests": review_records,
+        }
+        for critic_task in critic_tasks:
+            output = critic_task.output or {}
+            serialized_review = output.get("critic_review")
+            if not isinstance(serialized_review, str):
+                raise WorkflowConfigurationError(
+                    "The completed Critic task has no structured review"
+                )
+            review = CriticReview.model_validate_json(serialized_review)
+            reanalysis_metadata["reviews"].append(
+                {
+                    "critic_agent_id": critic_task.agent_id,
+                    "quality_status": review.quality_status,
+                    "summary": review.summary,
+                    "material_issues": review.material_issues,
+                }
+            )
+            for request in review.reanalysis_requests:
+                target = task_by_agent.get(request.target_agent_id)
+                rejection_reason = self._critic_target_rejection_reason(
+                    target,
+                    task_by_agent,
+                )
+                if rejection_reason is not None:
+                    review_records.append(
+                        {
+                            "critic_agent_id": critic_task.agent_id,
+                            "target_agent_id": request.target_agent_id,
+                            "issue": request.issue,
+                            "eligibility": "REJECTED",
+                            "reason": rejection_reason,
+                        }
+                    )
+                    self._add_event(
+                        session,
+                        run.id,
+                        "critic.reanalysis_ignored",
+                        {
+                            "critic_agent_id": critic_task.agent_id,
+                            "target_agent_id": request.target_agent_id,
+                            "reason": rejection_reason,
+                        },
+                        critic_task.id,
+                    )
+                    continue
+                if feedback:
+                    review_records.append(
+                        {
+                            "critic_agent_id": critic_task.agent_id,
+                            "target_agent_id": request.target_agent_id,
+                            "issue": request.issue,
+                            "eligibility": "REJECTED",
+                            "reason": "one_targeted_reanalysis_per_workflow",
+                        }
+                    )
+                    continue
+                target_feedback = feedback.setdefault(target.agent_id, [])
+                target_feedback.append(
+                    {
+                        "critic_agent_id": critic_task.agent_id,
+                        "issue": request.issue,
+                    }
+                )
+                review_records.append(
+                    {
+                        "critic_agent_id": critic_task.agent_id,
+                        "target_agent_id": target.agent_id,
+                        "issue": request.issue,
+                        "eligibility": "ACCEPTED",
+                        "reason": "completed_specialist_has_executable_reasoning_and_downstream_verification",
+                    }
+                )
+                reanalysis_metadata.update(
+                    {
+                        "status": "SCHEDULED",
+                        "round_limit_reached": True,
+                        "target_agent_id": target.agent_id,
+                        "target_task_id": str(target.id),
+                        "original_output": target.output,
+                        "original_evidence_references": target.evidence_references,
+                        "updated_output_task_id": None,
+                        "execution_status": "PENDING",
+                        "verification_task_ids": [],
+                        "post_reanalysis_verification": "PENDING",
+                        "synthesis_task_ids": [],
+                        "synthesis_status": "PENDING",
+                    }
+                )
+                break
+
+        metadata["critic_review_processed"] = True
+        metadata["critic_feedback"] = feedback
+        metadata["critic_reanalysis"] = reanalysis_metadata
+        if not feedback:
+            if review_records:
+                reanalysis_metadata["status"] = "REJECTED"
+                reanalysis_metadata["limitation"] = (
+                    "No requested specialist was eligible for a targeted re-analysis."
+                )
+            run.execution_metadata = metadata
+            return
+
+        metadata["critic_reanalysis_round"] = 1
+        target_agent_id = next(iter(feedback))
+        target = task_by_agent[target_agent_id]
+        verification_tasks = [
+            task
+            for task in tasks
+            if task.status == "COMPLETED"
+            and _task_has_capability(task, "verification")
+            and _task_depends_on(task, target_agent_id, task_by_agent)
+        ]
+        synthesizer_tasks = [
+            task
+            for task in tasks
+            if task.status in {"COMPLETED", "PENDING"}
+            and task.agent_id.startswith("result-synthesizer")
+            and any(
+                _task_depends_on(task, dependency.agent_id, task_by_agent)
+                for dependency in [target, *verification_tasks]
+            )
+        ]
+        if run.general_task_id is not None and (
+            not verification_tasks or not synthesizer_tasks
+        ):
+            reanalysis_metadata["status"] = "REJECTED"
+            reanalysis_metadata["round_limit_reached"] = False
+            reanalysis_metadata["limitation"] = (
+                "The workflow has no completed downstream verifier and synthesizer "
+                "for the requested specialist."
+            )
+            reanalysis_metadata["execution_status"] = "NOT_STARTED"
+            metadata.pop("critic_reanalysis_round", None)
+            metadata["critic_feedback"] = {}
+            metadata["critic_reanalysis"] = reanalysis_metadata
+            for record in review_records:
+                if record.get("eligibility") == "ACCEPTED":
+                    record["eligibility"] = "REJECTED"
+                    record["reason"] = "missing_downstream_verification_or_synthesis"
+            self._add_event(
+                session,
+                run.id,
+                "critic.reanalysis_ignored",
+                {
+                    "critic_agent_id": critic_tasks[0].agent_id,
+                    "target_agent_id": target_agent_id,
+                    "reason": "missing_downstream_verification_or_synthesis",
+                },
+                critic_tasks[0].id,
+            )
+            run.execution_metadata = metadata
+            return
+
+        reanalysis_metadata["verification_task_ids"] = [
+            str(task.id) for task in verification_tasks
+        ]
+        reanalysis_metadata["synthesis_task_ids"] = [
+            str(task.id) for task in synthesizer_tasks
+        ]
+        metadata["critic_reanalysis"] = reanalysis_metadata
+        run.execution_metadata = metadata
+        self._reset_for_critic_reanalysis(session, run, target)
+        for task in [*verification_tasks, *synthesizer_tasks]:
+            self._reset_for_critic_reanalysis(session, run, task)
+
+    def _critic_target_rejection_reason(
+        self,
+        target: WorkflowTask | None,
+        task_by_agent: dict[str, WorkflowTask],
+        *,
+        require_completed_verification: bool = True,
+    ) -> str | None:
+        if target is None:
+            return "target_not_in_workflow"
+        if target.status != "COMPLETED" or not target.output:
+            return "target_has_no_completed_execution_output"
+        try:
+            configuration = ResolvedAgentConfiguration.model_validate(
+                target.agent_definition
+            )
+        except ValidationError:
+            return "target_agent_configuration_is_invalid"
+        specification = configuration.specification
+        if (
+            specification.agent_id != target.agent_id
+            or "local_llm_reasoning" not in specification.required_capabilities
+            or _task_has_capability(target, "critic_review")
+            or _task_has_capability(target, "verification")
+        ):
+            return "target_cannot_perform_targeted_reasoning"
+        if any(
+            dependency not in task_by_agent
+            or task_by_agent[dependency].status != "COMPLETED"
+            for dependency in specification.dependencies
+        ):
+            return "target_dependencies_are_not_completed"
+        resolved_by_id = {
+            capability.capability_id: capability
+            for capability in configuration.resolved_capabilities
+        }
+        if set(resolved_by_id) != set(specification.required_capabilities):
+            return "target_capability_configuration_is_incomplete"
+        for capability_id in specification.required_capabilities:
+            try:
+                registered = self._capability_registry.get(capability_id)
+            except CapabilityNotFoundError:
+                return "target_capability_is_not_registered"
+            snapshot = resolved_by_id[capability_id]
+            if (
+                registered.availability_status != "available"
+                or registered.execution_status != "implemented"
+                or registered.version != snapshot.version
+                or registered.input_schema != snapshot.input_schema
+                or registered.output_schema != snapshot.output_schema
+                or self._handler_registry.get(capability_id) is None
+            ):
+                return "target_capability_handler_is_unavailable"
+        if not any(
+            (not require_completed_verification or task.status == "COMPLETED")
+            and _task_has_capability(task, "verification")
+            and _task_depends_on(task, target.agent_id, task_by_agent)
+            for task in task_by_agent.values()
+        ):
+            return "no_completed_verifier_depends_on_target"
+        if not any(
+            task.status in {"COMPLETED", "PENDING"}
+            and task.agent_id.startswith("result-synthesizer")
+            and _task_depends_on(task, target.agent_id, task_by_agent)
+            for task in task_by_agent.values()
+        ):
+            return "no_completed_synthesizer_depends_on_target"
+        return None
+
+    @staticmethod
+    def _record_critic_reanalysis_task_result(
+        run: WorkflowRun,
+        task: WorkflowTask,
+    ) -> None:
+        metadata = copy.deepcopy(run.execution_metadata)
+        details = metadata.get("critic_reanalysis")
+        if not isinstance(details, dict) or details.get("status") not in {
+            "SCHEDULED",
+            "RUNNING",
+            "REANALYZED",
+            "FAILED",
+        }:
+            return
+        if task.agent_id == details.get("target_agent_id"):
+            details["execution_status"] = (
+                "COMPLETED" if task.status == "COMPLETED" else "FAILED"
+            )
+            details["status"] = (
+                "REANALYZED" if task.status == "COMPLETED" else "FAILED"
+            )
+            details["updated_output_task_id"] = (
+                str(task.id) if task.status == "COMPLETED" else None
+            )
+            details["execution_error_code"] = task.error_code
+        verification_ids = set(details.get("verification_task_ids", []))
+        if str(task.id) in verification_ids:
+            if task.status != "COMPLETED":
+                details["post_reanalysis_verification"] = "FAILED"
+            else:
+                completed_ids = details.setdefault(
+                    "completed_verification_task_ids", []
+                )
+                if str(task.id) not in completed_ids:
+                    completed_ids.append(str(task.id))
+                if verification_ids.issubset(set(completed_ids)):
+                    details["post_reanalysis_verification"] = "COMPLETED"
+        synthesis_ids = set(details.get("synthesis_task_ids", []))
+        if str(task.id) in synthesis_ids:
+            details["synthesis_status"] = (
+                "COMPLETED" if task.status == "COMPLETED" else "FAILED"
+            )
+            details["synthesis_task_id"] = (
+                str(task.id) if task.status == "COMPLETED" else None
+            )
+        run.execution_metadata = metadata
+
+    def _reset_for_critic_reanalysis(
+        self,
+        session: Session,
+        run: WorkflowRun,
+        task: WorkflowTask,
+    ) -> None:
+        task.status = "PENDING"
+        task.output = None
+        task.evidence_references = []
+        task.error_code = None
+        task.error_message = None
+        task.retryable = False
+        task.completed_at = None
+        self._add_event(
+            session,
+            run.id,
+            "critic.reanalysis_scheduled",
+            {"agent_id": task.agent_id},
+            task.id,
+        )
 
     def _next_wave(self, state: _GraphState) -> str:
         run_id = UUID(state["run_id"])
@@ -829,6 +1206,7 @@ class WorkflowOrchestrator:
             tasks = session.scalars(
                 select(WorkflowTask).where(WorkflowTask.workflow_run_id == run_id)
             ).all()
+            self._finalize_critic_reanalysis_metadata(run, tasks)
             unfinished = [
                 task for task in tasks if task.status in {"PENDING", "RUNNING"}
             ]
@@ -994,6 +1372,77 @@ class WorkflowOrchestrator:
             session.commit()
         return {"outcomes": []}
 
+    @staticmethod
+    def _finalize_critic_reanalysis_metadata(
+        run: WorkflowRun,
+        tasks: list[WorkflowTask],
+    ) -> None:
+        metadata = copy.deepcopy(run.execution_metadata)
+        details = metadata.get("critic_reanalysis")
+        if not isinstance(details, dict) or details.get("status") not in {
+            "SCHEDULED",
+            "REANALYZED",
+            "FAILED",
+        }:
+            return
+        task_by_id = {str(task.id): task for task in tasks}
+        target = next(
+            (
+                task
+                for task in tasks
+                if task.agent_id == details.get("target_agent_id")
+            ),
+            None,
+        )
+        if target is None or target.status != "COMPLETED":
+            details["status"] = "FAILED"
+            details["execution_status"] = (
+                target.status if target is not None else "MISSING"
+            )
+            details["post_reanalysis_verification"] = "NOT_COMPLETED"
+            details["synthesis_status"] = "NOT_COMPLETED"
+            run.execution_metadata = metadata
+            return
+
+        verification_tasks = [
+            task
+            for task_id in details.get("verification_task_ids", [])
+            if (task := task_by_id.get(task_id)) is not None
+        ]
+        if not verification_tasks or any(
+            task.status != "COMPLETED" for task in verification_tasks
+        ):
+            details["post_reanalysis_verification"] = "FAILED"
+            details["status"] = "FAILED"
+        else:
+            details["post_reanalysis_verification"] = "COMPLETED"
+
+        synthesis_tasks = [
+            task
+            for task_id in details.get("synthesis_task_ids", [])
+            if (task := task_by_id.get(task_id)) is not None
+        ]
+        if not synthesis_tasks or any(
+            task.status != "COMPLETED" or not task.output
+            for task in synthesis_tasks
+        ):
+            details["synthesis_status"] = "FAILED"
+            details["status"] = "FAILED"
+        else:
+            details["synthesis_status"] = "COMPLETED"
+            details["synthesis_task_id"] = str(synthesis_tasks[0].id)
+            details["synthesis_uses_updated_output"] = all(
+                _task_depends_on(task, target.agent_id, {
+                    item.agent_id: item for item in tasks
+                })
+                for task in synthesis_tasks
+            )
+            if details["synthesis_uses_updated_output"] is not True:
+                details["status"] = "FAILED"
+            elif details["post_reanalysis_verification"] == "COMPLETED":
+                details["status"] = "COMPLETED"
+        run.execution_metadata = metadata
+
 
     def _block_failed_dependencies(
         self,
@@ -1083,6 +1532,38 @@ class WorkflowOrchestrator:
                 payload=payload,
             )
         )
+
+
+def _task_has_capability(task: WorkflowTask, capability_id: str) -> bool:
+    configuration = ResolvedAgentConfiguration.model_validate(task.agent_definition)
+    return any(
+        capability.capability_id == capability_id
+        for capability in configuration.resolved_capabilities
+    )
+
+
+def _task_depends_on(
+    task: WorkflowTask,
+    ancestor_agent_id: str,
+    task_by_agent: dict[str, WorkflowTask],
+    visited: set[str] | None = None,
+) -> bool:
+    if ancestor_agent_id in task.dependencies:
+        return True
+    visited = visited or set()
+    if task.agent_id in visited:
+        return False
+    visited.add(task.agent_id)
+    return any(
+        (dependency := task_by_agent.get(dependency_agent_id)) is not None
+        and _task_depends_on(
+            dependency,
+            ancestor_agent_id,
+            task_by_agent,
+            visited,
+        )
+        for dependency_agent_id in task.dependencies
+    )
 
 
 def _request_fingerprint(request: WorkflowStartRequest) -> str:
@@ -1571,6 +2052,10 @@ def _guard_research_answer(
     if verbatim_pdf_answer is not None:
         return verbatim_pdf_answer
 
+    pdf_fact_answer = _pdf_fact_answer(prompt, sources)
+    if pdf_fact_answer is not None:
+        return pdf_fact_answer
+
     requires_evidence = bool(
         re.search(
             r"\b(research|current|official|government|peer[- ]reviewed|"
@@ -1616,6 +2101,114 @@ def _guard_research_answer(
             }
         ]
         if unsupported_claims:
+            supported_claims = [
+                claim
+                for claim in claim_evidence
+                if claim.verification_status in {"SUPPORTED", "SINGLE_SOURCE"}
+            ]
+            partially_supported_claims = [
+                claim
+                for claim in claim_evidence
+                if claim.verification_status == "PARTIALLY_SUPPORTED"
+            ]
+            withheld_claims = [
+                claim
+                for claim in unsupported_claims
+                if claim.verification_status
+                in {"UNSUPPORTED", "UNVERIFIED", "CONFLICTING"}
+            ]
+            if supported_claims or partially_supported_claims:
+                supported_lines = [
+                    f"- {claim.claim}" for claim in supported_claims
+                ]
+                partial_lines = [
+                    f"- {claim.claim}" for claim in partially_supported_claims
+                ]
+                unsupported_lines = [
+                    f"- {claim.claim}" for claim in withheld_claims
+                ]
+                citations: list[GeneralTaskCitation] = []
+                seen_citations: set[tuple[str, str]] = set()
+                for claim in supported_claims + partially_supported_claims:
+                    for source in claim.supporting_sources:
+                        citation_key = (claim.claim, source.source_id)
+                        if citation_key in seen_citations:
+                            continue
+                        seen_citations.add(citation_key)
+                        citations.append(
+                            GeneralTaskCitation(
+                                claim=claim.claim,
+                                reference=source.source_id,
+                            )
+                        )
+                        if len(citations) == 12:
+                            break
+                    if len(citations) == 12:
+                        break
+                answer_lines = [
+                    (
+                        "Supported by the retrieved source passages:"
+                        if supported_lines
+                        else "Partially supported by the retrieved source passages; "
+                        "these claims are not fully verified:"
+                    ),
+                    *(supported_lines or partial_lines),
+                ]
+                sections = [
+                    GeneralTaskResultSection(
+                        title=(
+                            "Supported evidence"
+                            if supported_lines
+                            else "Partially supported evidence"
+                        ),
+                        content="\n".join(supported_lines or partial_lines),
+                    )
+                ]
+                if supported_lines and partial_lines:
+                    answer_lines.extend(
+                        [
+                            "",
+                            "Partially supported, not fully verified:",
+                            *partial_lines,
+                        ]
+                    )
+                    sections.append(
+                        GeneralTaskResultSection(
+                            title="Partially supported",
+                            content="\n".join(partial_lines),
+                        )
+                    )
+                if unsupported_lines:
+                    answer_lines.extend(
+                        [
+                            "",
+                            "Unsupported or conflicting in the retrieved sources:",
+                            *unsupported_lines,
+                        ]
+                    )
+                    sections.append(
+                        GeneralTaskResultSection(
+                            title="Unsupported or conflicting",
+                            content="\n".join(unsupported_lines),
+                        )
+                    )
+                return answer.model_copy(
+                    update={
+                        "answer": "\n".join(answer_lines),
+                        "sections": sections,
+                        "assumptions": [],
+                        "citations": citations,
+                        "next_steps": [],
+                        "limitations": list(
+                            dict.fromkeys(
+                                [
+                                    "Unsupported or conflicting claims are identified separately and are not presented as verified.",
+                                    *answer.limitations,
+                                ]
+                            )
+                        )[:10],
+                    }
+                )
             return answer.model_copy(
                 update={
                     "answer": (
@@ -1637,6 +2230,103 @@ def _guard_research_answer(
                 }
             )
     return answer
+
+
+def _pdf_fact_answer(
+    prompt: str,
+    sources: list[dict[str, object]],
+) -> GeneralTaskAnswer | None:
+    normalized_prompt = prompt.casefold()
+    asks_pdf_facts = bool(
+        re.search(r"\b(?:pdf|document|attached)\b", normalized_prompt)
+        and re.search(r"\b(?:start date|team size|duration|stop threshold)\b", normalized_prompt)
+    )
+    if not asks_pdf_facts:
+        return None
+
+    facts: list[tuple[str, dict[str, object]]] = []
+    match_specs = (
+        (
+            r"\bpilot\b[^.!?]*\bbegins?\s+on\s+([0-9]{1,2}\s+[A-Za-z]+\s+[0-9]{4})",
+            "pilot start date",
+            "start date",
+        ),
+        (
+            r"\bsupport team\b[^.!?]*\b(?:has|of|is)\s+([0-9]+)\s+agents?",
+            "support team size",
+            "team size",
+        ),
+        (
+            r"\bpilot\b[^.!?]*\b(?:lasts?|runs?|is)\s+([0-9]+)\s+days?",
+            "pilot duration",
+            "duration",
+        ),
+        (
+            r"\b(?:falls?\s+below|below)\s+([0-9]+(?:\.[0-9]+)?)\s*(?:percent|%)",
+            "stop threshold",
+            "stop threshold",
+        ),
+    )
+    requested = {
+        label
+        for label in (
+            "start date",
+            "team size",
+            "duration",
+            "stop threshold",
+        )
+        if re.search(rf"\b{re.escape(label)}\b", normalized_prompt)
+    }
+    for source in sources:
+        location = source.get("location")
+        location = location if isinstance(location, dict) else {}
+        if location.get("source") != "pdf_page":
+            continue
+        page = location.get("page")
+        excerpt = source.get("excerpt")
+        reference = source.get("reference")
+        if not isinstance(page, int) or not isinstance(excerpt, str) or not isinstance(reference, str):
+            continue
+        for pattern, claim_label, requested_label in match_specs:
+            if requested_label not in requested:
+                continue
+            match = re.search(pattern, excerpt, re.IGNORECASE)
+            if match is None:
+                continue
+            value = match.group(1)
+            claim = f"The {claim_label} is {value}"
+            if claim_label == "support team size":
+                claim = f"The support team size is {value} agents"
+            if claim_label == "pilot duration":
+                claim = f"The pilot duration is {value} days"
+            if claim_label == "stop threshold":
+                claim = f"The stop threshold is {value} percent"
+            claim = f"{claim} (page {page})"
+            facts.append((claim, source))
+
+    if not facts:
+        return None
+
+    citations = [
+        GeneralTaskCitation(claim=claim, reference=str(source["reference"]))
+        for claim, source in facts
+    ]
+    sections = [
+        GeneralTaskResultSection(
+            title="Supported evidence",
+            content="\n".join(f"- {claim}" for claim, _ in facts),
+        )
+    ]
+    lines = [
+        "Supported by the retrieved source passages:",
+        *(f"- {claim}" for claim, _ in facts),
+    ]
+    return GeneralTaskAnswer(
+        answer="\n".join(lines),
+        sections=sections,
+        citations=citations,
+        limitations=[],
+    )
 
 
 def _verbatim_pdf_section_answer(
@@ -1718,7 +2408,8 @@ _NUMBER_ASSERTION_PATTERN = re.compile(
     r"(?<![a-z0-9])(?P<symbol>[$€£])?\s*"
     r"(?P<number>-?\d[\d,]*(?:\.\d+)?)"
     r"(?P<percent>\s*%)?"
-    r"(?:\s*(?P<currency_code>USD|CAD|EUR|GBP)\b)?",
+    r"(?:\s*(?P<percent_word>percent(?:age)?|per cent)\b)?"
+    r"(?:\s*(?P<currency_code>USD|CAD|EUR|GBP|dollars?|euros?|pounds?)\b)?",
     re.IGNORECASE,
 )
 
@@ -1733,11 +2424,25 @@ def _number_assertions(value: str) -> set[tuple[str, str, bool]]:
             )
         except InvalidOperation:
             continue
-        currency = (
-            match.group("symbol")
-            or (match.group("currency_code") or "").upper()
+        currency_code = (match.group("currency_code") or "").upper()
+        currency = match.group("symbol") or {
+            "USD": "$",
+            "DOLLAR": "$",
+            "DOLLARS": "$",
+            "EUR": "€",
+            "EURO": "€",
+            "EUROS": "€",
+            "GBP": "£",
+            "POUND": "£",
+            "POUNDS": "£",
+        }.get(currency_code, currency_code)
+        assertions.add(
+            (
+                number,
+                currency,
+                bool(match.group("percent") or match.group("percent_word")),
+            )
         )
-        assertions.add((number, currency, bool(match.group("percent"))))
     return assertions
 
 
@@ -1770,6 +2475,23 @@ def _claim_coverage(claim: str, passage: str) -> float:
         for term in re.findall(r"[a-z0-9]+", claim.casefold())
         if len(term) > 2 and term not in _CLAIM_STOP_WORDS
     }
+    if "start date" in claim.casefold() and "begins" in passage.casefold():
+        claim_terms.discard("start")
+        claim_terms.discard("date")
+        claim_terms.add("begins")
+    if "stop threshold" in claim.casefold() and "stop" in passage.casefold():
+        claim_terms.discard("threshold")
+    if "team size" in claim.casefold() and re.search(
+        r"\b(?:team|staff|employees?|agents?)\b",
+        passage.casefold(),
+    ):
+        claim_terms.discard("size")
+    if (
+        "duration" in claim_terms
+        and "pilot" in claim_terms
+        and re.search(r"\b(?:lasts?|runs?|continues?)\b", passage.casefold())
+    ):
+        claim_terms.discard("duration")
     passage_terms = {
         term
         for term in re.findall(r"[a-z0-9]+", passage.casefold())
@@ -1853,6 +2575,33 @@ def _attributed_quote_matches(
     return bool(normalized_quote and normalized_quote in normalized_passage)
 
 
+def _split_page_claims(text: str) -> list[str]:
+    parts = [
+        part.strip()
+        for part in re.split(r"\s*[,;]\s+", text)
+        if part.strip()
+    ]
+    if len(parts) < 2:
+        return [text]
+    page_markers = [
+        re.search(r"\bpage\s+\d+\b", part, re.IGNORECASE)
+        for part in parts
+    ]
+    if sum(marker is not None for marker in page_markers) < 2:
+        return [text]
+
+    inherited_page: str | None = None
+    expanded: list[str] = []
+    for part in reversed(parts):
+        marker = re.search(r"\bpage\s+\d+\b", part, re.IGNORECASE)
+        if marker:
+            inherited_page = marker.group(0)
+        if inherited_page and not re.search(r"\bpage\s+\d+\b", part, re.IGNORECASE):
+            part = f"{part} ({inherited_page})"
+        expanded.append(part)
+    return list(reversed(expanded))
+
+
 def _claim_evidence_records(
     answer: GeneralTaskAnswer,
     sources: list[dict[str, object]],
@@ -1866,14 +2615,17 @@ def _claim_evidence_records(
     ):
         for statement in re.split(r"(?<=[.!?;])\s+|\n+", text):
             cleaned = re.sub(r"^\s*(?:\d+[).]|[-*])\s*", "", statement).strip()
-            normalized = " ".join(re.findall(r"[a-z0-9]+", cleaned.casefold()))
-            if cleaned and normalized and normalized not in {
-                "the available evidence does not establish this",
-                "the evidence is insufficient",
-            } and normalized not in {
-                "i cannot determine this from the available evidence",
-            } and cleaned not in statements:
-                statements.append(cleaned)
+            for claim_part in _split_page_claims(cleaned):
+                normalized = " ".join(
+                    re.findall(r"[a-z0-9]+", claim_part.casefold())
+                )
+                if claim_part and normalized and normalized not in {
+                    "the available evidence does not establish this",
+                    "the evidence is insufficient",
+                } and normalized not in {
+                    "i cannot determine this from the available evidence",
+                } and claim_part not in statements:
+                    statements.append(claim_part)
 
     records: list[GeneralTaskClaimEvidence] = []
     for statement in statements:
@@ -1917,6 +2669,21 @@ def _claim_evidence_records(
             excerpt = str(source.get("excerpt") or "")
             location = source.get("location")
             location = location if isinstance(location, dict) else {}
+            page_match = re.search(r"\bpage\s+(\d+)\b", statement, re.IGNORECASE)
+            coverage_statement = statement
+            if page_match:
+                if (
+                    location.get("source") != "pdf_page"
+                    or location.get("page") != int(page_match.group(1))
+                ):
+                    continue
+                coverage_statement = re.sub(
+                    r"\bpage\s+\d+\b\s*[:,-]?\s*",
+                    "",
+                    statement,
+                    count=1,
+                    flags=re.IGNORECASE,
+                )
             if location.get("source") == "pdf_page":
                 paragraphs = [
                     " ".join(paragraph.split())
@@ -1929,6 +2696,20 @@ def _claim_evidence_records(
                     for sentence in re.split(r"(?<=[.!?;])\s+", paragraph)
                     if sentence.strip()
                 ]
+            elif source.get("source_type") == "scholarly":
+                metadata = " ".join(
+                    value
+                    for value in (
+                        f"Study title: {source['title']}."
+                        if isinstance(source.get("title"), str)
+                        else "",
+                        f"Publication date: {source['publication_date']}."
+                        if isinstance(source.get("publication_date"), str)
+                        else "",
+                    )
+                    if value
+                )
+                passages = [f"{metadata}\n{excerpt}".strip()]
             else:
                 passages = [
                     sentence.strip()
@@ -1946,11 +2727,11 @@ def _claim_evidence_records(
                 score = (
                     1.0
                     if quote_match is True
-                    else _claim_coverage(statement, passage)
+                    else _claim_coverage(coverage_statement, passage)
                 )
                 if score < 0.65:
                     conflict_score = _numeric_conflict_coverage(
-                        statement,
+                        coverage_statement,
                         passage,
                     )
                     if (

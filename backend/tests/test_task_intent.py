@@ -55,6 +55,29 @@ def test_fallback_classifies_task_types_and_capabilities(
     assert expected_capability in intent.required_capabilities
 
 
+def test_complex_multidomain_task_selects_critic_capability() -> None:
+    classifier = TaskIntentClassifier(
+        UnavailableInference(),  # type: ignore[arg-type]
+        build_default_capability_registry(),
+    )
+
+    intent = asyncio.run(
+        classifier.classify(
+            "Compare a software startup's marketing campaign budget and hiring plan."
+        )
+    )
+
+    assert intent.complexity == "COMPLEX"
+    assert {
+        "BUSINESS",
+        "CAREER",
+        "FINANCE",
+        "MARKETING",
+        "TECHNOLOGY",
+    }.issubset(intent.domains)
+    assert "critic_review" in intent.required_capabilities
+
+
 def test_semantic_intent_is_used_when_valid() -> None:
     class Inference:
         async def generate_structured(self, prompt, response_model):
@@ -359,6 +382,9 @@ def test_simple_factual_question_uses_direct_answer_without_clarification() -> N
 
     assert intent.task_type == "PROBLEM_SOLVING"
     assert intent.output_type == "Direct answer"
+    assert intent.complexity == "SIMPLE"
+    assert intent.domains == ["TECHNOLOGY"]
+    assert "critic_review" not in intent.required_capabilities
     assert intent.required_capabilities == ["local_llm_reasoning"]
     assert intent.missing_information == []
     assert intent.attachment_need == "NONE"

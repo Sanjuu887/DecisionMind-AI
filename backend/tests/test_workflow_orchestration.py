@@ -5,7 +5,11 @@ from uuid import uuid4
 
 import pytest
 from pydantic import ValidationError
+from sqlalchemy import create_engine, select
+from sqlalchemy.orm import Session, sessionmaker
 
+from app.db.base import Base
+from app.models.workflows import WorkflowRun, WorkflowTask
 from app.core.workflow_exceptions import (
     CapabilityContractError,
     CapabilityNotConfiguredError,
@@ -16,6 +20,7 @@ from app.schemas.agents import (
     CapabilityDefinition,
     ContractField,
     DataContract,
+    PermissionBoundaries,
     ResolvedAgentConfiguration,
     ResourceConstraints,
 )
@@ -27,8 +32,13 @@ from app.services.capability_executor import (
     _matches_retrieved_url_evidence,
     validate_contract,
 )
-from app.services.capability_registry import CapabilityRegistry
+from app.services.capability_registry import WORKFLOW_USER_PERMISSION_GRANTS
+from app.services.capability_registry import (
+    CapabilityRegistry,
+    build_default_capability_registry,
+)
 from app.schemas.tasks import GeneralTaskAnswer, GeneralTaskCitation
+from app.schemas.tasks import CriticReview
 from app.api.v1.routes.workflows import _deterministic_dataset_totals_answer
 from app.services.workflow_orchestration import (
     _allowed_evidence_references,
@@ -37,6 +47,7 @@ from app.services.workflow_orchestration import (
     _decode_synthesized_answer,
     _apply_explicit_information_limits,
     _guard_research_answer,
+    WorkflowOrchestrator,
 )
 from app.services.analysis import analyze_uploaded_dataset
 
@@ -108,6 +119,493 @@ def context() -> CapabilityExecutionContext:
         idempotency_key=uuid4(),
         allowed_evidence_references=frozenset({"document:known"}),
     )
+
+
+def _critic_workflow(
+    tmp_path,
+    review: CriticReview,
+    *,
+    register_reasoning_handler: bool = True,
+):
+    engine = create_engine(f"sqlite:///{tmp_path / 'critic-workflow.db'}")
+    Base.metadata.create_all(engine)
+    session_factory = sessionmaker(engine)
+    registry = build_default_capability_registry()
+
+    def agent_definition(
+        agent_id: str,
+        capability_id: str,
+        dependencies: list[str] | None = None,
+    ) -> dict:
+        capability_definition = registry.get(capability_id)
+        specification = AgentSpecification(
+            agent_id=agent_id,
+            display_name=agent_id.replace("-", " ").title(),
+            professional_role="Workflow Test Specialist",
+            description="A persisted workflow test agent.",
+            responsibility="Review the supplied workflow context.",
+            objective="Return a bounded structured finding.",
+            task_scope=["Use only the supplied workflow context."],
+            required_capabilities=[capability_id],
+            dependencies=dependencies or [],
+            permission_boundaries=PermissionBoundaries(
+                allowed_permissions=capability_definition.permission_requirements
+            ),
+            input_contract=capability_definition.input_schema,
+            output_contract=capability_definition.output_schema,
+        )
+        return ResolvedAgentConfiguration(
+            specification=specification,
+            resolved_capabilities=[capability_definition],
+        ).model_dump(mode="json")
+
+    handler_registry = CapabilityHandlerRegistry()
+
+    async def reasoning_handler(_payload, _context):
+        return CapabilityHandlerResult({"reasoning": "{}"})
+
+    if register_reasoning_handler:
+        handler_registry.register("local_llm_reasoning", reasoning_handler)
+    run_id = uuid4()
+    with session_factory() as session:
+        run = WorkflowRun(
+            id=run_id,
+            general_task_id=uuid4(),
+            owner_id=uuid4(),
+            idempotency_key=uuid4(),
+            status="RUNNING",
+            decision_snapshot={},
+            agent_team_specification={},
+            execution_metadata={},
+        )
+        session.add(run)
+        session.flush()
+        session.add_all(
+            [
+                WorkflowTask(
+                    workflow_run_id=run.id,
+                    agent_id="specialist-a",
+                    professional_role="Task Specialist",
+                    execution_priority=50,
+                    dependencies=[],
+                    agent_definition=agent_definition(
+                        "specialist-a",
+                        "local_llm_reasoning",
+                    ),
+                    status="COMPLETED",
+                    output={"reasoning": '{"answer":"Initial specialist result"}'},
+                    evidence_references=[],
+                    attempt_count=1,
+                ),
+                WorkflowTask(
+                    workflow_run_id=run.id,
+                    agent_id="verification",
+                    professional_role="Verification Specialist",
+                    execution_priority=90,
+                    dependencies=["specialist-a"],
+                    agent_definition=agent_definition("verification", "verification"),
+                    status="COMPLETED",
+                    output={"verification": "{}"},
+                    evidence_references=[],
+                    attempt_count=1,
+                ),
+                WorkflowTask(
+                    workflow_run_id=run.id,
+                    agent_id="quality-critic",
+                    professional_role="Critic Specialist",
+                    execution_priority=95,
+                    dependencies=["specialist-a", "verification"],
+                    agent_definition=agent_definition("quality-critic", "critic_review"),
+                    status="COMPLETED",
+                    output={"critic_review": review.model_dump_json()},
+                    evidence_references=[],
+                    attempt_count=1,
+                ),
+            ]
+        )
+        session.commit()
+
+        session.add(
+            WorkflowTask(
+                workflow_run_id=run.id,
+                agent_id="result-synthesizer",
+                professional_role="Meta-Agent",
+                execution_priority=100,
+                dependencies=[
+                    "specialist-a",
+                    "verification",
+                    "quality-critic",
+                ],
+                agent_definition=agent_definition(
+                    "result-synthesizer",
+                    "local_llm_reasoning",
+                    ["specialist-a", "verification", "quality-critic"],
+                ),
+                status="COMPLETED",
+                output={"reasoning": "{}"},
+                evidence_references=[],
+                attempt_count=1,
+            )
+        )
+        session.commit()
+
+    orchestrator = WorkflowOrchestrator(session_factory, registry, handler_registry)
+    return engine, session_factory, run_id, orchestrator
+
+
+def test_critic_schedules_one_targeted_rerun_and_verification(tmp_path) -> None:
+    review = CriticReview(
+        quality_status="NEEDS_REVISION",
+        summary="The specialist omitted the stated time constraint.",
+        material_issues=["The time constraint was not addressed."],
+        reanalysis_requests=[
+            {
+                "target_agent_id": "specialist-a",
+                "issue": "Address the user's stated time constraint.",
+            }
+        ],
+    )
+    engine, session_factory, run_id, orchestrator = _critic_workflow(tmp_path, review)
+
+    with session_factory() as session:
+        run = session.get(WorkflowRun, run_id)
+        assert run is not None
+        tasks = session.scalars(
+            select(WorkflowTask).where(WorkflowTask.workflow_run_id == run_id)
+        ).all()
+        orchestrator._schedule_critic_reanalysis(session, run, tasks)
+        session.commit()
+
+    with session_factory() as session:
+        run = session.get(WorkflowRun, run_id)
+        assert run is not None
+        tasks_by_agent = {
+            task.agent_id: task
+            for task in session.scalars(
+                select(WorkflowTask).where(WorkflowTask.workflow_run_id == run_id)
+            ).all()
+        }
+        assert tasks_by_agent["specialist-a"].status == "PENDING"
+        assert tasks_by_agent["verification"].status == "PENDING"
+        assert tasks_by_agent["result-synthesizer"].status == "PENDING"
+        assert tasks_by_agent["quality-critic"].status == "COMPLETED"
+        assert run.execution_metadata["critic_reanalysis_round"] == 1
+        assert run.execution_metadata["critic_feedback"]["specialist-a"][0]["issue"] == (
+            "Address the user's stated time constraint."
+        )
+        orchestrator._schedule_critic_reanalysis(
+            session,
+            run,
+            list(tasks_by_agent.values()),
+        )
+        assert tasks_by_agent["specialist-a"].status == "PENDING"
+
+    engine.dispose()
+
+
+@pytest.mark.parametrize(
+    "review",
+    [
+        CriticReview(
+            quality_status="ACCEPTED",
+            summary="The work addresses the task within the available evidence.",
+        ),
+        CriticReview(
+            quality_status="NEEDS_REVISION",
+            summary="The reported target is not part of this completed workflow.",
+            reanalysis_requests=[
+                {
+                    "target_agent_id": "unknown-agent",
+                    "issue": "Recheck the missing output.",
+                }
+            ],
+        ),
+    ],
+)
+def test_critic_does_not_rerun_on_acceptance_or_invalid_target(
+    tmp_path,
+    review: CriticReview,
+) -> None:
+    engine, session_factory, run_id, orchestrator = _critic_workflow(tmp_path, review)
+
+    with session_factory() as session:
+        run = session.get(WorkflowRun, run_id)
+        assert run is not None
+        tasks = session.scalars(
+            select(WorkflowTask).where(WorkflowTask.workflow_run_id == run_id)
+        ).all()
+        orchestrator._schedule_critic_reanalysis(session, run, tasks)
+        session.commit()
+        assert all(task.status == "COMPLETED" for task in tasks)
+        assert "critic_reanalysis_round" not in run.execution_metadata
+        assert run.execution_metadata["critic_reanalysis"]["status"] == (
+            "REJECTED" if review.reanalysis_requests else "NOT_REQUESTED"
+        )
+
+    engine.dispose()
+
+
+def test_critic_rejects_target_without_registered_capability_handler(tmp_path) -> None:
+    review = CriticReview(
+        quality_status="NEEDS_REVISION",
+        summary="The specialist result needs a targeted correction.",
+        reanalysis_requests=[
+            {
+                "target_agent_id": "specialist-a",
+                "issue": "Address the missing time constraint.",
+            }
+        ],
+    )
+    engine, session_factory, run_id, orchestrator = _critic_workflow(
+        tmp_path,
+        review,
+        register_reasoning_handler=False,
+    )
+
+    with session_factory() as session:
+        run = session.get(WorkflowRun, run_id)
+        assert run is not None
+        tasks = session.scalars(
+            select(WorkflowTask).where(WorkflowTask.workflow_run_id == run_id)
+        ).all()
+        orchestrator._schedule_critic_reanalysis(session, run, tasks)
+        session.commit()
+
+    with session_factory() as session:
+        run = session.get(WorkflowRun, run_id)
+        assert run is not None
+        tasks_by_agent = {
+            task.agent_id: task
+            for task in session.scalars(
+                select(WorkflowTask).where(WorkflowTask.workflow_run_id == run_id)
+            ).all()
+        }
+        assert tasks_by_agent["specialist-a"].status == "COMPLETED"
+        assert run.execution_metadata["critic_reanalysis"]["status"] == "REJECTED"
+        assert run.execution_metadata["critic_reanalysis"]["requests"][0]["reason"] == (
+            "target_capability_handler_is_unavailable"
+        )
+        assert "critic_reanalysis_round" not in run.execution_metadata
+
+    engine.dispose()
+
+
+def test_critic_rerun_reverifies_and_synthesizes_updated_output(tmp_path) -> None:
+    engine = create_engine(f"sqlite:///{tmp_path / 'critic-live-flow.db'}")
+    Base.metadata.create_all(engine)
+    session_factory = sessionmaker(engine)
+    registry = build_default_capability_registry()
+    handler_registry = CapabilityHandlerRegistry()
+    review = CriticReview(
+        quality_status="NEEDS_REVISION",
+        summary="The original analysis omitted the two-week limit.",
+        material_issues=["The stated deadline was not addressed."],
+        reanalysis_requests=[
+            {
+                "target_agent_id": "specialist-a",
+                "issue": "Address the user's two-week deadline.",
+            }
+        ],
+    )
+    specialist_attempts = 0
+    verification_inputs: list[str] = []
+    synthesis_inputs: list[str] = []
+
+    async def reasoning_handler(payload, execution_context):
+        nonlocal specialist_attempts
+        if execution_context.agent_id == "specialist-a":
+            specialist_attempts += 1
+            if "critic_feedback" in json.loads(payload["decision_context"]):
+                result = {"answer": "Run a two-week pilot before expanding."}
+            else:
+                result = {"answer": "Run a pilot before expanding."}
+            return CapabilityHandlerResult(
+                {"reasoning": json.dumps(result, sort_keys=True)}
+            )
+        dependencies = json.loads(payload["dependency_results"])
+        specialist_result = next(
+            item["output"]["reasoning"]
+            for item in dependencies
+            if item["agent_id"] == "specialist-a"
+        )
+        synthesis_inputs.append(specialist_result)
+        return CapabilityHandlerResult(
+            {"reasoning": json.dumps({"answer": specialist_result})}
+        )
+
+    async def verification_handler(payload, _execution_context):
+        dependencies = json.loads(payload["dependency_results"])
+        specialist_result = next(
+            item["output"]["reasoning"]
+            for item in dependencies
+            if item["agent_id"] == "specialist-a"
+        )
+        verification_inputs.append(specialist_result)
+        return CapabilityHandlerResult(
+            {"verification": json.dumps({"checked": specialist_result})}
+        )
+
+    async def critic_handler(_payload, _execution_context):
+        return CapabilityHandlerResult({"critic_review": review.model_dump_json()})
+
+    handler_registry.register("local_llm_reasoning", reasoning_handler)
+    handler_registry.register("verification", verification_handler)
+    handler_registry.register("critic_review", critic_handler)
+    orchestrator = WorkflowOrchestrator(
+        session_factory,
+        registry,
+        handler_registry,
+    )
+    def agent_definition(
+        agent_id: str,
+        capability_id: str,
+        dependencies: list[str],
+    ) -> dict:
+        capability_definition = registry.get(capability_id)
+        specification = AgentSpecification(
+            agent_id=agent_id,
+            display_name=agent_id.replace("-", " ").title(),
+            professional_role="Workflow Acceptance Specialist",
+            description="A bounded specialist used by the controlled acceptance flow.",
+            responsibility="Address the assigned task from its available context.",
+            objective="Return a structured result and preserve uncertainty.",
+            task_scope=["Use only the supplied workflow context."],
+            required_capabilities=[capability_id],
+            dependencies=dependencies,
+            permission_boundaries=PermissionBoundaries(
+                allowed_permissions=capability_definition.permission_requirements
+            ),
+            input_contract=capability_definition.input_schema,
+            output_contract=capability_definition.output_schema,
+        )
+        return ResolvedAgentConfiguration(
+            specification=specification,
+            resolved_capabilities=[capability_definition],
+        ).model_dump(mode="json")
+
+    run_id = uuid4()
+    with session_factory() as session:
+        run = WorkflowRun(
+            id=run_id,
+            general_task_id=uuid4(),
+            owner_id=uuid4(),
+            idempotency_key=uuid4(),
+            status="PENDING",
+            decision_snapshot={"problem_statement": "Plan a pilot within two weeks."},
+            agent_team_specification={},
+            execution_metadata={},
+        )
+        session.add(run)
+        session.flush()
+        session.add_all(
+            [
+                WorkflowTask(
+                    workflow_run_id=run.id,
+                    agent_id="specialist-a",
+                    professional_role="Task Specialist",
+                    execution_priority=50,
+                    dependencies=[],
+                    agent_definition=agent_definition(
+                        "specialist-a",
+                        "local_llm_reasoning",
+                        [],
+                    ),
+                    status="PENDING",
+                    output=None,
+                    evidence_references=[],
+                ),
+                WorkflowTask(
+                    workflow_run_id=run.id,
+                    agent_id="verification",
+                    professional_role="Verification Specialist",
+                    execution_priority=90,
+                    dependencies=["specialist-a"],
+                    agent_definition=agent_definition(
+                        "verification",
+                        "verification",
+                        ["specialist-a"],
+                    ),
+                    status="PENDING",
+                    output=None,
+                    evidence_references=[],
+                ),
+                WorkflowTask(
+                    workflow_run_id=run.id,
+                    agent_id="quality-critic",
+                    professional_role="Critic Specialist",
+                    execution_priority=95,
+                    dependencies=["specialist-a", "verification"],
+                    agent_definition=agent_definition(
+                        "quality-critic",
+                        "critic_review",
+                        ["specialist-a", "verification"],
+                    ),
+                    status="PENDING",
+                    output=None,
+                    evidence_references=[],
+                ),
+                WorkflowTask(
+                    workflow_run_id=run.id,
+                    agent_id="result-synthesizer",
+                    professional_role="Meta-Agent",
+                    execution_priority=100,
+                    dependencies=[
+                        "specialist-a",
+                        "verification",
+                        "quality-critic",
+                    ],
+                    agent_definition=agent_definition(
+                        "result-synthesizer",
+                        "local_llm_reasoning",
+                        ["specialist-a", "verification", "quality-critic"],
+                    ),
+                    status="PENDING",
+                    output=None,
+                    evidence_references=[],
+                ),
+            ]
+        )
+        session.commit()
+
+    asyncio.run(
+        orchestrator._execute_graph(
+            run_id,
+            max_concurrency=2,
+            granted_permissions=WORKFLOW_USER_PERMISSION_GRANTS,
+        )
+    )
+
+    with session_factory() as session:
+        run = session.get(WorkflowRun, run_id)
+        assert run is not None
+        tasks_by_agent = {
+            task.agent_id: task
+            for task in session.scalars(
+                select(WorkflowTask).where(WorkflowTask.workflow_run_id == run_id)
+            ).all()
+        }
+        metadata = run.execution_metadata["critic_reanalysis"]
+        assert run.status == "COMPLETED"
+        assert specialist_attempts == 2
+        assert tasks_by_agent["specialist-a"].attempt_count == 2
+        assert tasks_by_agent["verification"].attempt_count == 2
+        assert tasks_by_agent["result-synthesizer"].status == "COMPLETED"
+        assert metadata["status"] == "COMPLETED", metadata
+        assert metadata["execution_status"] == "COMPLETED"
+        assert metadata["post_reanalysis_verification"] == "COMPLETED"
+        assert metadata["synthesis_uses_updated_output"] is True
+        assert metadata["original_output"]["reasoning"] == (
+            '{"answer": "Run a pilot before expanding."}'
+        )
+        assert verification_inputs[-1] == tasks_by_agent["specialist-a"].output[
+            "reasoning"
+        ]
+        assert synthesis_inputs[-1] == tasks_by_agent["specialist-a"].output[
+            "reasoning"
+        ]
+        assert "two-week pilot" in synthesis_inputs[-1]
+
+    engine.dispose()
 
 
 def test_contract_validation_rejects_wrong_types_extra_fields_and_oversize() -> None:
@@ -615,6 +1113,45 @@ def test_claim_evidence_preserves_passage_and_pdf_page_location() -> None:
     assert source.location["page"] == 4
 
 
+def test_scholarly_claim_verification_uses_title_and_publication_date_metadata() -> None:
+    title = "Urban green spaces and mental health: Findings from Uganda"
+    excerpt = (
+        "Our study suggests that urban green spaces may improve mental health "
+        "among residents of rapidly urbanizing African low-income cities."
+    )
+    answer = GeneralTaskAnswer(
+        answer=(
+            f"A 2025 study titled {title} suggests urban green spaces may "
+            "improve mental health among residents."
+        )
+    )
+    source = {
+        "reference": "url:https://openalex.org/W4410055545",
+        "title": title,
+        "publication_date": "2025",
+        "source_type": "scholarly",
+        "excerpt": excerpt,
+    }
+    records = _claim_evidence_records(answer, [source])
+    guarded = _guard_research_answer(
+        answer,
+        "Research academic findings on urban green space and mental health.",
+        [source],
+    )
+
+    assert records[0].verification_status == "PARTIALLY_SUPPORTED"
+    assert records[0].supporting_sources[0].title == title
+    assert records[0].supporting_sources[0].publication_date == "2025"
+    assert records[0].supporting_sources[0].passage == excerpt
+    assert "Partially supported" in guarded.answer
+    assert guarded.citations == [
+        GeneralTaskCitation(
+            claim=answer.answer,
+            reference="url:https://openalex.org/W4410055545",
+        )
+    ]
+
+
 def test_github_file_provenance_reaches_saved_claim_evidence() -> None:
     document_id = "11111111-1111-4111-8111-111111111111"
     claim = "The repository documents its evidence workflow."
@@ -688,6 +1225,51 @@ def test_source_requiring_answer_is_withheld_when_no_passages_were_retrieved() -
     assert guarded.sections == []
     assert guarded.citations == []
     assert any("No retrieved source passages" in item for item in guarded.limitations)
+
+
+def test_research_guard_keeps_supported_claims_and_labels_unsupported_claims() -> None:
+    answer = GeneralTaskAnswer(
+        answer=(
+            "The pilot district is Cedar Point. "
+            "Cedar Point had 100,000 residents in 2024."
+        )
+    )
+    sources = [
+        {
+            "reference": "document:pilot",
+            "title": "pilot.pdf",
+            "source_type": "pdf_page",
+            "location": {"source": "pdf_page", "page": 1},
+            "excerpt": "Pilot district: Cedar Point. Approved grant amount: 18,420 dollars.",
+        },
+        {
+            "reference": "document:timeline",
+            "title": "pilot.pdf",
+            "source_type": "pdf_page",
+            "location": {"source": "pdf_page", "page": 2},
+            "excerpt": "Maximum evaluation period: 14 weeks.",
+        },
+    ]
+
+    guarded = _guard_research_answer(
+        answer,
+        "According to the uploaded PDF, state the pilot district and population.",
+        sources,
+    )
+
+    assert "The pilot district is Cedar Point." in guarded.answer
+    assert "Cedar Point had 100,000 residents in 2024." in guarded.answer
+    assert "Unsupported or conflicting in the retrieved sources:" in guarded.answer
+    assert guarded.citations == [
+        GeneralTaskCitation(
+            claim="The pilot district is Cedar Point.",
+            reference="document:pilot",
+        )
+    ]
+    assert [section.title for section in guarded.sections] == [
+        "Supported evidence",
+        "Unsupported or conflicting",
+    ]
 
 
 def test_exact_quoted_pdf_claim_requires_matching_page_provenance() -> None:
@@ -873,6 +1455,188 @@ def test_claim_evidence_rejects_currency_mismatch_and_surfaces_conflicts() -> No
     )
     assert "do not substantiate all factual claims" in guarded.answer
     assert guarded.citations == []
+
+
+def test_pdf_page_citations_and_currency_words_match_source_provenance() -> None:
+    source = {
+        "reference": "document:pilot",
+        "title": "pilot.pdf",
+        "source_type": "pdf_page",
+        "location": {"source": "pdf_page", "page": 1},
+        "excerpt": (
+            "Pilot district: Cedar Point. "
+            "Approved grant amount: 18,420 dollars."
+        ),
+    }
+
+    records = _claim_evidence_records(
+        GeneralTaskAnswer(
+            answer=(
+                "Page 1: Pilot district is Cedar Point. "
+                "Page 1: Approved grant amount is $18,420."
+            )
+        ),
+        [source],
+    )
+    wrong_page = _claim_evidence_records(
+        GeneralTaskAnswer(answer="Page 2: Pilot district is Cedar Point."),
+        [source],
+    )
+
+    assert [record.verification_status for record in records] == [
+        "SINGLE_SOURCE",
+        "SINGLE_SOURCE",
+    ]
+    assert all(
+        record.supporting_sources[0].location["page"] == 1
+        for record in records
+    )
+    assert wrong_page[0].verification_status == "UNSUPPORTED"
+
+
+def test_pdf_page_claim_paraphrases_and_spelled_out_percent_are_supported() -> None:
+    sources = [
+        {
+            "reference": "document:pilot",
+            "title": "pilot.pdf",
+            "source_type": "pdf_page",
+            "location": {"source": "pdf_page", "page": 1},
+            "excerpt": "The support team has 12 agents.",
+        },
+        {
+            "reference": "document:pilot",
+            "title": "pilot.pdf",
+            "source_type": "pdf_page",
+            "location": {"source": "pdf_page", "page": 2},
+            "excerpt": (
+                "The pilot lasts 14 days. Stop the pilot if the resolution "
+                "rate falls below 82 percent."
+            ),
+        },
+    ]
+
+    records = _claim_evidence_records(
+        GeneralTaskAnswer(
+            answer=(
+                "The support team size is 12 agents (page 1). "
+                "The pilot duration is 14 days (page 2). "
+                "The resolution rate falls below 82% (page 2)."
+            )
+        ),
+        sources,
+    )
+    unsupported = _claim_evidence_records(
+        GeneralTaskAnswer(answer="The resolution rate falls below 83% (page 2)."),
+        sources,
+    )
+
+    assert [record.verification_status for record in records] == [
+        "SINGLE_SOURCE",
+        "SINGLE_SOURCE",
+        "SINGLE_SOURCE",
+    ]
+    assert [record.supporting_sources[0].location["page"] for record in records] == [
+        1,
+        2,
+        2,
+    ]
+    assert unsupported[0].verification_status == "CONFLICTING"
+
+
+def test_combined_page_claim_sentence_is_split_without_losing_page_provenance() -> None:
+    sources = [
+        {
+            "reference": "document:phoenix",
+            "title": "project-phoenix.pdf",
+            "source_type": "pdf_page",
+            "location": {"source": "pdf_page", "page": 1},
+            "excerpt": (
+                "Project Phoenix page one. The pilot begins on 12 January 2027 "
+                "and has a support team of 12 agents."
+            ),
+        },
+        {
+            "reference": "document:phoenix",
+            "title": "project-phoenix.pdf",
+            "source_type": "pdf_page",
+            "location": {"source": "pdf_page", "page": 2},
+            "excerpt": (
+                "Project Phoenix page two. The pilot lasts 14 days. Stop the "
+                "pilot if the resolution rate falls below 82 percent."
+            ),
+        },
+    ]
+
+    records = _claim_evidence_records(
+        GeneralTaskAnswer(
+            answer=(
+                "The pilot start date is 12 January 2027 (page 1), "
+                "support team size is 12 agents (page 1), "
+                "pilot duration is 14 days (page 2), "
+                "stop threshold is 82 percent (page 2)."
+            )
+        ),
+        sources,
+    )
+
+    assert [record.verification_status for record in records] == [
+        "SINGLE_SOURCE",
+        "SINGLE_SOURCE",
+        "SINGLE_SOURCE",
+        "SINGLE_SOURCE",
+    ]
+    assert [record.supporting_sources[0].location["page"] for record in records] == [
+        1,
+        1,
+        2,
+        2,
+    ]
+
+
+def test_pdf_fact_answer_uses_exact_page_values() -> None:
+    sources = [
+        {
+            "reference": "document:phoenix",
+            "title": "project-phoenix.pdf",
+            "source_type": "pdf_page",
+            "location": {"source": "pdf_page", "page": 1},
+            "excerpt": (
+                "Project Phoenix page one. The pilot begins on 12 January 2027 "
+                "and has a support team of 12 agents."
+            ),
+        },
+        {
+            "reference": "document:phoenix",
+            "title": "project-phoenix.pdf",
+            "source_type": "pdf_page",
+            "location": {"source": "pdf_page", "page": 2},
+            "excerpt": (
+                "Project Phoenix page two. The pilot lasts 14 days. Stop the "
+                "pilot if the resolution rate falls below 82 percent."
+            ),
+        },
+    ]
+
+    guarded = _guard_research_answer(
+        GeneralTaskAnswer(answer="No grounded answer was produced."),
+        (
+            "Using the attached PDF, state the start date and team size from "
+            "page 1, and the duration and stop threshold from page 2."
+        ),
+        sources,
+    )
+
+    assert "12 January 2027" in guarded.answer
+    assert "12 agents" in guarded.answer
+    assert "14 days" in guarded.answer
+    assert "82 percent" in guarded.answer
+    assert [citation.reference for citation in guarded.citations] == [
+        "document:phoenix",
+        "document:phoenix",
+        "document:phoenix",
+        "document:phoenix",
+    ]
+    assert all("(page " in citation.claim for citation in guarded.citations)
 
 
 def test_unsupported_numeric_recommendation_is_not_verified() -> None:

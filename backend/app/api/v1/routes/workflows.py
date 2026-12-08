@@ -45,7 +45,7 @@ from app.schemas.workflows import (
     WorkflowTaskResponse,
     WorkflowWebSocketAuthMessage,
 )
-from app.schemas.tasks import GeneralTaskAnswer, GeneralTaskCitation
+from app.schemas.tasks import CriticReview, GeneralTaskAnswer, GeneralTaskCitation
 from app.services.tokens import InvalidAccessTokenError, decode_access_token
 from app.services.capability_executor import CapabilityHandlerRegistry
 from app.services.intelligence import InferenceService, OllamaProvider
@@ -737,7 +737,8 @@ def get_capability_handler_registry() -> CapabilityHandlerRegistry:
                     "instructions, and this workflow's prerequisite results as the "
                     "complete task context. Do not use or invent information from "
                     "unrelated tasks. Follow the assigned responsibility, objective, "
-                    "and task_scope. "
+                    "and task_scope. If task_context includes critic_feedback, address "
+                    "that specific feedback and preserve any remaining uncertainty. "
                     "Prepare the actual user-facing result for the task. Answer the "
                     "request directly; do not paraphrase or repeat it. Adapt the sections "
                     "to the task instead of forcing a generic report template. Use only "
@@ -819,6 +820,50 @@ def get_capability_handler_registry() -> CapabilityHandlerRegistry:
             )}
         )
 
+    async def critic_review_handler(payload, _context):
+        status = await inference.status()
+        if not status.get("available") or not status.get("model_available"):
+            raise CapabilityNotConfiguredError(
+                "The configured local Ollama model is unavailable"
+            )
+        try:
+            review = await inference.generate_structured(
+                (
+                    "Act as a bounded quality-control Critic for this task. Review "
+                    "whether the findings address the user's objective; whether factual "
+                    "claims are supported by the supplied evidence; whether numerical "
+                    "values and calculations are consistent; whether specialists "
+                    "contradict one another; whether important information is missing; "
+                    "whether assumptions and uncertainty are clear; and whether any "
+                    "recommendation follows from the analysis. Do not expose private "
+                    "reasoning. Return concise material findings only. Put a "
+                    "reanalysis_request only when a specific agent listed in "
+                    "eligible_reanalysis_targets can resolve a material issue with one "
+                    "targeted rerun. Use its exact agent_id. If no eligible target fits, "
+                    "return no reanalysis request and state the limitation in the summary "
+                    "or material_issues. Never request another Critic pass, repeat the "
+                    "whole workflow, target the Critic, or fabricate evidence. "
+                    "Task context and available evidence:\n"
+                    f"{payload.get('decision_context', '')}\n"
+                    "Persisted specialist and verification outputs:\n"
+                    f"{payload.get('dependency_results', '')}"
+                ),
+                CriticReview,
+            )
+            if not isinstance(review, CriticReview):
+                raise CapabilityHandlerError(
+                    "The Critic returned an invalid structured review"
+                )
+            return CapabilityHandlerResult(
+                {"critic_review": review.model_dump_json()}
+            )
+        except CapabilityNotConfiguredError:
+            raise
+        except CapabilityHandlerError:
+            raise
+        except Exception as exc:
+            raise CapabilityHandlerError("Critic review inference failed") from exc
+
     async def evidence_handler(payload, context):
         try:
             attached: list[UUID] = []
@@ -871,17 +916,6 @@ def get_capability_handler_registry() -> CapabilityHandlerRegistry:
                             KnowledgeDocument.category == "DOCUMENT",
                         )
                     ).all() if requested_ids else []
-                    indexed_knowledge_ids = session.scalars(
-                        select(KnowledgeDocument.id)
-                        .where(
-                            KnowledgeDocument.owner_id == context.owner_id,
-                            KnowledgeDocument.category == "DOCUMENT",
-                            KnowledgeDocument.processing_status == "READY",
-                            KnowledgeDocument.vector_index_status == "INDEXED",
-                        )
-                        .order_by(KnowledgeDocument.created_at.desc())
-                        .limit(100)
-                    ).all()
                     unindexed_knowledge_documents = bool(
                         session.scalar(
                             select(KnowledgeDocument.id).where(
@@ -898,7 +932,6 @@ def get_capability_handler_registry() -> CapabilityHandlerRegistry:
                                 document.id
                                 for document in task_documents
                             ]
-                            + list(indexed_knowledge_ids)
                         )
                     )
                 else:
@@ -1549,6 +1582,7 @@ def get_capability_handler_registry() -> CapabilityHandlerRegistry:
     registry.register("alternative_comparison", alternative_handler)
     registry.register("contradiction_detection", contradiction_handler)
     registry.register("verification", verification_handler)
+    registry.register("critic_review", critic_review_handler)
     return registry
 
 
@@ -1744,6 +1778,7 @@ def _workflow_response(run: WorkflowRun) -> WorkflowResponse:
         completed_at=run.completed_at,
         max_retries=run.execution_metadata.get("max_retries", 1),
         max_concurrency=run.execution_metadata.get("max_concurrency", 2),
+        critic_reanalysis=run.execution_metadata.get("critic_reanalysis"),
         tasks=[
             _workflow_task_response(task)
             for task in sorted(

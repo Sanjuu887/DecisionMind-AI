@@ -2664,16 +2664,40 @@ function TaskResult({
                   candidate !== null &&
                   (candidate as Record<string, unknown>).reference === reference,
               );
-              const source =
-                matchingSources.find(
-                  (candidate) =>
-                    typeof citation.claim === "string" &&
-                    candidate.excerpt === citation.claim,
-                ) ??
-                (matchingSources.length === 1 ? matchingSources[0] : undefined);
               const claimAssessment = claimEvidence.find(
                 (claim) => claim.claim === citation.claim,
               );
+              const claimSourceItems = Array.isArray(
+                claimAssessment?.supporting_sources,
+              )
+                ? claimAssessment.supporting_sources
+                    .map(asResultRecord)
+                    .filter(
+                      (item): item is Record<string, unknown> =>
+                        item !== null,
+                    )
+                : [];
+              const claimSource = claimSourceItems.find(
+                (item) => item.source_id === reference,
+              );
+              const source =
+                claimSource
+                  ? {
+                      reference,
+                      title: claimSource.title,
+                      source_type: claimSource.source_type,
+                      url: claimSource.url,
+                      location: claimSource.location,
+                      excerpt: claimSource.passage,
+                    }
+                  : matchingSources.find(
+                        (candidate) =>
+                          typeof citation.claim === "string" &&
+                          candidate.excerpt === citation.claim,
+                      ) ??
+                    (matchingSources.length === 1
+                      ? matchingSources[0]
+                      : undefined);
               const sourceUrl = source ? safeHttpUrl(source.url) : null;
               const sourceLocation =
                 source &&
@@ -2728,6 +2752,11 @@ function TaskResult({
                       {sourceLocationText && (
                         <p className="mt-1 text-[11px] text-[#8994a1]">
                           {sourceLocationText}
+                        </p>
+                      )}
+                      {typeof source.source_type === "string" && (
+                        <p className="mt-1 text-[11px] text-[#8994a1]">
+                          Source type: {formatResultLabel(source.source_type)}
                         </p>
                       )}
                       {typeof source.excerpt === "string" && (

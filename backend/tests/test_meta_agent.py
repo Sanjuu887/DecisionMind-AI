@@ -90,6 +90,47 @@ def test_evidence_research_gets_verifier_even_when_intent_type_is_misclassified(
     assert verifier.dependencies == ["source-research"]
 
 
+def test_complex_multidomain_plan_adds_critic_after_specialists() -> None:
+    class Inference:
+        async def generate_structured(self, prompt, response_model):
+            assert "COMPLEX" in prompt
+            assert "FINANCE" in prompt
+            return MetaAgentPlan(
+                team_name="Startup planning team",
+                agents=[
+                    PlannedAgent(
+                        agent_id="business-analysis",
+                        display_name="Business Analyst",
+                        role="Startup Business Specialist",
+                        responsibility="Assess the supplied startup plan.",
+                        objective="Identify relevant business considerations.",
+                        task_scope=["Use only the supplied task and evidence."],
+                        required_capabilities=["local_llm_reasoning"],
+                    )
+                ],
+            )
+
+    plan = asyncio.run(
+        MetaAgentPlanner(Inference()).plan(  # type: ignore[arg-type]
+            {
+                "task_type": "DECISION",
+                "complexity": "COMPLEX",
+                "domains": ["BUSINESS", "FINANCE"],
+                "alternatives": [],
+            },
+            ["local_llm_reasoning", "critic_review"],
+        )
+    )
+
+    critic = next(
+        agent for agent in plan.agents if "critic_review" in agent.required_capabilities
+    )
+    specialist = next(
+        agent for agent in plan.agents if agent.agent_id == "business-analysis"
+    )
+    assert critic.dependencies == [specialist.agent_id]
+
+
 def test_meta_agent_plan_rejects_cyclic_dependencies() -> None:
     agent_a = PlannedAgent(
         agent_id="agent-a",

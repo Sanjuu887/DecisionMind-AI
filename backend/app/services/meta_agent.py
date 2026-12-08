@@ -139,6 +139,9 @@ class MetaAgentPlanner:
         prompt = (
             "Create a bounded dynamic specialist team for the supplied task. "
             "Do not use fixed role names. "
+            "Use the declared task complexity and every relevant domain to select "
+            "the specialists; multi-domain tasks need complementary perspectives, "
+            "not duplicate generic analysts. "
             "Only use capabilities from this allowlist: "
             f"{available_capabilities}. "
             "Every agent must have a role, responsibility, objective, and required_capabilities. "
@@ -163,7 +166,18 @@ class MetaAgentPlanner:
                     )
                 role_description = f"{agent.display_name} {agent.role}"
                 if (
+                    "critic_review" in available_capabilities
+                    and re.search(
+                        r"\b(?:critic|quality control)\b",
+                        role_description,
+                        flags=re.IGNORECASE,
+                    )
+                    and "critic_review" not in agent.required_capabilities
+                ):
+                    agent.required_capabilities = ["critic_review"]
+                if (
                     "verification" in available_capabilities
+                    and "critic_review" not in agent.required_capabilities
                     and re.search(
                         r"\b(?:verification|verifier|validator)\b",
                         role_description,
@@ -174,6 +188,16 @@ class MetaAgentPlanner:
                     agent.required_capabilities = ["verification"]
             alternatives = decision_context.get("alternatives")
             task_type = decision_context.get("task_type")
+            task_intent = decision_context.get("task_intent")
+            intent_complexity = (
+                task_intent.get("complexity")
+                if isinstance(task_intent, dict)
+                else None
+            )
+            complexity = decision_context.get("complexity", intent_complexity)
+            domains = decision_context.get("domains")
+            if not isinstance(domains, list) and isinstance(task_intent, dict):
+                domains = task_intent.get("domains")
             needs_independent_verification = (
                 any(
                     "evidence_retrieval" in agent.required_capabilities
@@ -187,6 +211,11 @@ class MetaAgentPlanner:
                     or task_type in {"RESEARCH", "DATA_ANALYSIS"}
                 )
             ) and "verification" in available_capabilities
+            needs_critic = (
+                complexity == "COMPLEX"
+                or isinstance(domains, list) and len(domains) > 1
+                or isinstance(alternatives, list) and len(alternatives) > 1
+            ) and "critic_review" in available_capabilities
             if needs_independent_verification and not any(
                 "verification" in agent.required_capabilities
                 for agent in result.agents
@@ -216,6 +245,36 @@ class MetaAgentPlanner:
                         execution_priority=100,
                     )
                 )
+            if needs_critic and not any(
+                "critic_review" in agent.required_capabilities
+                for agent in result.agents
+            ):
+                if len(result.agents) >= 20:
+                    raise RuntimeError(
+                        "The specialist plan has no room for the required Critic."
+                    )
+                result.agents.append(
+                    PlannedAgent(
+                        agent_id="quality-critic",
+                        display_name="Quality Critic",
+                        role="Critic Specialist",
+                        responsibility=(
+                            "Assess objective coverage, evidence support, numerical "
+                            "consistency, disagreements, missing information, assumptions, "
+                            "recommendations, and uncertainty."
+                        ),
+                        objective=(
+                            "Report material issues and request targeted re-analysis only "
+                            "when one bounded rerun can resolve the issue."
+                        ),
+                        task_scope=[
+                            "Use only the original task and persisted specialist outputs.",
+                            "Never request a second critique or an unbounded workflow loop.",
+                        ],
+                        required_capabilities=["critic_review"],
+                        execution_priority=95,
+                    )
+                )
             verification_ids = {
                 agent.agent_id
                 for agent in result.agents
@@ -226,17 +285,30 @@ class MetaAgentPlanner:
                 for agent in result.agents
                 if "risk_identification" in agent.required_capabilities
             }
+            critic_ids = {
+                agent.agent_id
+                for agent in result.agents
+                if "critic_review" in agent.required_capabilities
+            }
             analysis_ids = [
                 agent.agent_id
                 for agent in result.agents
-                if agent.agent_id not in verification_ids | risk_ids
+                if agent.agent_id
+                not in verification_ids | risk_ids | critic_ids
             ]
             for agent in result.agents:
                 if agent.agent_id in verification_ids:
                     agent.dependencies = [
                         candidate.agent_id
                         for candidate in result.agents
-                        if candidate.agent_id not in verification_ids
+                        if candidate.agent_id
+                        not in verification_ids | critic_ids
+                    ]
+                elif agent.agent_id in critic_ids:
+                    agent.dependencies = [
+                        candidate.agent_id
+                        for candidate in result.agents
+                        if candidate.agent_id not in critic_ids
                     ]
                 elif agent.agent_id in risk_ids:
                     agent.dependencies = analysis_ids
@@ -244,7 +316,8 @@ class MetaAgentPlanner:
                     agent.dependencies = [
                         dependency
                         for dependency in agent.dependencies
-                        if dependency not in verification_ids | risk_ids
+                        if dependency
+                        not in verification_ids | risk_ids | critic_ids
                     ]
             return result
         raise RuntimeError("The Meta-Agent returned an invalid plan")

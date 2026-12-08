@@ -51,6 +51,7 @@ export interface Workflow {
   completed_at: string | null;
   max_retries: number;
   max_concurrency: number;
+  critic_reanalysis?: Record<string, unknown> | null;
   tasks: WorkflowTask[];
 }
 
@@ -164,6 +165,9 @@ function isWorkflow(value: unknown): value is Workflow {
     (value.completed_at === null || typeof value.completed_at === "string") &&
     typeof value.max_retries === "number" &&
     typeof value.max_concurrency === "number" &&
+    (value.critic_reanalysis === undefined ||
+      value.critic_reanalysis === null ||
+      isRecord(value.critic_reanalysis)) &&
     Array.isArray(value.tasks) &&
     value.tasks.every(isWorkflowTask)
   );

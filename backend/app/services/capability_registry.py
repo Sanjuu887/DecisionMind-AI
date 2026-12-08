@@ -275,5 +275,19 @@ def build_default_capability_registry() -> CapabilityRegistry:
                 "implemented",
                 ["Verification does not guarantee correctness.", "No approval-only behavior."],
             ),
+            capability(
+                "critic_review",
+                "Critic review",
+                "Reviews completed specialist findings and requests bounded, targeted re-analysis when resolvable.",
+                "critique",
+                "critic_review",
+                ["decision.context.read", "analysis.verify"],
+                "implemented",
+                [
+                    "Reviews only supplied task context and persisted specialist outputs.",
+                    "Requests at most one bounded re-analysis wave.",
+                    "Does not replace evidence verification or guarantee correctness.",
+                ],
+            ),
         )
     )
