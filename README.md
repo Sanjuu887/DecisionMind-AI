@@ -102,7 +102,8 @@ The configured local chat model is `qwen3:4b`. The embedding model is `bge-m3`.
 
 **Architecture diagram to be added**
 
-`[ADD MAIN PHASE 1 ARCHITECTURE DIAGRAM HERE]`
+![Uploading image.png…]()
+
 
 At a high level:
 
