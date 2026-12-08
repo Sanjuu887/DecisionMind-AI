@@ -100,7 +100,6 @@ The configured local chat model is `qwen3:4b`. The embedding model is `bge-m3`.
 
 ## 4. Architecture
 
-[DecisionMindAI.pdf](https://github.com/user-attachments/files/36017710/DecisionMindAI.pdf)
 <img width="2752" height="1536" alt="architecture" src="https://github.com/user-attachments/assets/87a1e4d6-26c2-45c0-b923-e205447a82c1" />
 
 
